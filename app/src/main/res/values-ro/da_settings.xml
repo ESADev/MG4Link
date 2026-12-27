@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Alege 720p dacă Android Auto se conectează, dar imaginea nu apare. Se aplică la următoarea conectare.</string>
     <string name="dset_video_fps">Rată de cadre video</string>
     <string name="dset_video_fps_summary">60 fps oferă video mai fluid (cel mai bine prin USB sau Wi-Fi 5 GHz), dar consumă mai multe resurse ale telefonului și bandă Wi-Fi. Se aplică la următoarea conectare.</string>
+    <string name="dset_buffer_min">Min</string>
 </resources>

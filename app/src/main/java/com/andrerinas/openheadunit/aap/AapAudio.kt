@@ -52,7 +52,6 @@ internal class AapAudio(
     private val audioQueueCapacity = settings.audioQueueCapacity
     private val enableAudioSink = settings.enableAudioSink
     private val attachHwDspEqualizer = settings.attachHwDspEqualizer
-    private val mediaBufferMillis = settings.mediaAudioBufferMillis
     private fun playbackFocusMode() = settings.effectivePlaybackFocusMode(context)
 
     /**
@@ -616,19 +615,18 @@ internal class AapAudio(
         val gain = (1.0f + (offset / 100.0f)).coerceIn(0.0f, 3.0f)
 
         // Voice and Navigation benefit from lower latency. Cap the multiplier for those channels.
-        // On USB, media bypasses the Wi-Fi jitter buffer completely and uses multiplier 1 (~106 ms
-        // floor in AudioTrackWrapper, matching stock AllGo) for low A/V latency. On Wi-Fi,
-        // MediaAudioBuffer sizes the track so minBufferSize * 8 does not override the chosen preset.
+        // On USB (or Wi-Fi "Min" 0 ms preset), media bypasses the jitter buffer completely and uses
+        // multiplier 1 (true minimum Android AudioTrack buffer) for lowest A/V latency. On Wi-Fi
+        // with a positive preset, MediaAudioBuffer sizes the track so minBufferSize * 8 does not
+        // override the chosen preset.
         val wireless = isWireless()
+        val configuredBufferMs = MediaAudioBuffer.sanitize(settings.mediaAudioBufferMillis)
+        val jitterMs = if (channel == Channel.ID_AUD && wireless) configuredBufferMs else 0
+        val lowLatencyMedia = channel == Channel.ID_AUD && (!wireless || jitterMs == 0)
         val effectiveMultiplier = when {
-            channel == Channel.ID_AUD && !wireless -> 1
+            lowLatencyMedia -> 1
             channel == Channel.ID_AUD -> audioLatencyMultiplier.coerceAtMost(2)
             else -> audioLatencyMultiplier.coerceAtMost(4)
-        }
-        val jitterMs = if (channel == Channel.ID_AUD && wireless) {
-            MediaAudioBuffer.sanitize(mediaBufferMillis)
-        } else {
-            0
         }
 
         AppLog.i(

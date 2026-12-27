@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Выберите 720p, если Android Auto подключается, но изображения нет. Настройка применяется при следующем подключении.</string>
     <string name="dset_video_fps">Частота кадров видео</string>
     <string name="dset_video_fps_summary">60 fps делает видео плавнее (лучше по USB или Wi-Fi 5 ГГц), но сильнее нагружает телефон и канал Wi-Fi. Применяется при следующем подключении.</string>
+    <string name="dset_buffer_min">Мин</string>
 </resources>

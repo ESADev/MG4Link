@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Kies 720p als Android Auto verbinding maakt maar er geen beeld verschijnt. Geldt vanaf de volgende verbinding.</string>
     <string name="dset_video_fps">Videoframerate</string>
     <string name="dset_video_fps_summary">60 fps geeft vloeiender beeld (het beste via USB of 5 GHz Wi-Fi), maar belast de telefoon en Wi-Fi zwaarder. Geldt vanaf de volgende verbinding.</string>
+    <string name="dset_buffer_min">Min</string>
 </resources>

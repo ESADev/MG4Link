@@ -9,8 +9,9 @@ package com.andrerinas.openheadunit.decoder
  * delay, fewer underruns when SoftAP is busy with video.
  */
 object MediaAudioBuffer {
+    const val MIN_MILLIS = 0
     const val DEFAULT_MILLIS = 1000
-    val presets = listOf(200, 500, 750, DEFAULT_MILLIS, 1250, 1500)
+    val presets = listOf(MIN_MILLIS, 200, 500, 750, DEFAULT_MILLIS, 1250, 1500)
 
     private const val HEADROOM_MILLIS = 200
     private const val MIN_TRACK_BUFFER_BYTES = 16 * 1024

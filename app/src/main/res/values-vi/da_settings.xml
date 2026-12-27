@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Chọn 720p nếu Android Auto kết nối nhưng không có hình ảnh. Áp dụng từ lần kết nối tiếp theo.</string>
     <string name="dset_video_fps">Tốc độ khung hình video</string>
     <string name="dset_video_fps_summary">60 fps giúp hình ảnh mượt hơn (tốt nhất qua USB hoặc Wi-Fi 5 GHz), nhưng tốn thêm tài nguyên điện thoại và băng thông Wi-Fi. Áp dụng từ lần kết nối tiếp theo.</string>
+    <string name="dset_buffer_min">Tối thiểu</string>
 </resources>

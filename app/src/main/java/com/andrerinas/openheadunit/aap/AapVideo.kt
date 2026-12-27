@@ -32,6 +32,7 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
      */
     private var messageBuffer = ByteBuffer.allocate(INITIAL_BUFFER_BYTES)
     private var legacyAssembledBuffer: ByteArray? = null
+    private var assembledSourcePtsUs = 0L
     private var lastKeyframeRequestMs = 0L
     private var lastAnomalyReportMs = 0L
 
@@ -98,6 +99,7 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
      * per-event line is what tells a reporter's log *when* it happened relative to what they saw.
      */
     private fun handleAnomaly(anomaly: VideoFragmentAssembler.Anomaly, message: AapMessage) {
+        assembledSourcePtsUs = 0L
         when (anomaly) {
             VideoFragmentAssembler.Anomaly.TRUNCATED_PREVIOUS -> {
                 // The previous frame never got its flag 10 and was dropped unassembled. Nothing bad
@@ -208,6 +210,18 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
         return -1
     }
 
+    private fun readSourceTimestampUs(buf: ByteArray, payloadOffset: Int, len: Int): Long {
+        if (payloadOffset != VideoFragmentAssembler.OFFSET_TIMESTAMP_INDICATION || len < 10) return 0L
+        return ((buf[2].toLong() and 0xFFL) shl 56) or
+            ((buf[3].toLong() and 0xFFL) shl 48) or
+            ((buf[4].toLong() and 0xFFL) shl 40) or
+            ((buf[5].toLong() and 0xFFL) shl 32) or
+            ((buf[6].toLong() and 0xFFL) shl 24) or
+            ((buf[7].toLong() and 0xFFL) shl 16) or
+            ((buf[8].toLong() and 0xFFL) shl 8) or
+            (buf[9].toLong() and 0xFFL)
+    }
+
     /** Whether a frame starts at [offset], i.e. there is a start code there with payload behind it. */
     private fun payloadStartsAt(buf: ByteArray, offset: Int, len: Int): Boolean {
         val startCodeLen = findStartCode(buf, offset, len)
@@ -244,12 +258,15 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
         return when (val action = decision.action) {
             is VideoFragmentAssembler.Action.DecodeWhole -> {
                 messageBuffer.clear()
-                videoDecoder.decode(buf, action.payloadOffset, len - action.payloadOffset)
+                assembledSourcePtsUs = 0L
+                val sourcePtsUs = readSourceTimestampUs(buf, action.payloadOffset, len)
+                videoDecoder.decode(buf, action.payloadOffset, len - action.payloadOffset, sourcePtsUs)
                 true
             }
 
             is VideoFragmentAssembler.Action.BeginAssembly -> {
                 messageBuffer.clear()
+                assembledSourcePtsUs = readSourceTimestampUs(buf, action.payloadOffset, len)
                 val bytes = len - action.payloadOffset
                 if (ensureCapacity(bytes)) {
                     messageBuffer.put(buf, action.payloadOffset, bytes)
@@ -291,15 +308,17 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
                 messageBuffer.put(buf, 0, len)
                 messageBuffer.flip()
                 val assembledSize = messageBuffer.limit()
+                val sourcePtsUs = assembledSourcePtsUs
+                assembledSourcePtsUs = 0L
 
                 if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.LOLLIPOP) {
                     if (legacyAssembledBuffer == null || legacyAssembledBuffer!!.size < assembledSize) {
                         legacyAssembledBuffer = ByteArray(assembledSize + 1024)
                     }
                     messageBuffer.get(legacyAssembledBuffer!!, 0, assembledSize)
-                    videoDecoder.decode(legacyAssembledBuffer!!, 0, assembledSize)
+                    videoDecoder.decode(legacyAssembledBuffer!!, 0, assembledSize, sourcePtsUs)
                 } else {
-                    videoDecoder.decode(messageBuffer.array(), 0, assembledSize)
+                    videoDecoder.decode(messageBuffer.array(), 0, assembledSize, sourcePtsUs)
                 }
 
                 messageBuffer.clear()
@@ -324,6 +343,7 @@ internal class AapVideo(private val videoDecoder: VideoDecoder, private val sett
         // be closed, or a session that ends mid-frame leaves the next one's first fragments looking
         // like a truncation.
         assembler.reset()
+        assembledSourcePtsUs = 0L
         lastAnomalyReportMs = 0L
     }
 }

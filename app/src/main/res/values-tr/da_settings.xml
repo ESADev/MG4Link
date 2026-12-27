@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Android Auto bağlanıyor ancak görüntü gelmiyorsa 720p seçin. Bir sonraki bağlantıda uygulanır.</string>
     <string name="dset_video_fps">Video kare hızı</string>
     <string name="dset_video_fps_summary">60 fps daha akıcı görüntü sunar (USB veya 5 GHz Wi-Fi önerilir), ancak telefon ve Wi-Fi bant genişliğini daha fazla kullanır. Bir sonraki bağlantıda uygulanır.</string>
+    <string name="dset_buffer_min">Min</string>
 </resources>

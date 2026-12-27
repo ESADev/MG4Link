@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Wybierz 720p, jeśli Android Auto się łączy, ale obraz się nie pojawia. Zmiana obowiązuje od następnego połączenia.</string>
     <string name="dset_video_fps">Liczba klatek wideo</string>
     <string name="dset_video_fps_summary">60 fps zapewnia płynniejszy obraz (najlepiej przez USB lub Wi-Fi 5 GHz), ale mocniej obciąża telefon i Wi-Fi. Obowiązuje od następnego połączenia.</string>
+    <string name="dset_buffer_min">Min</string>
 </resources>

@@ -591,10 +591,13 @@ class DaSettingsActivity : BaseActivity() {
                 settings.useAacAudio = !it
                 appliesOnReconnect()
             })
-            val buffers = listOf(200, 500, 1000, 1500)
-            val buffer = buffers.indexOf(settings.mediaAudioBufferMillis).takeIf { it >= 0 } ?: 2
+            val buffers = listOf(0, 200, 500, 1000, 1500)
+            val buffer = buffers.indexOf(settings.mediaAudioBufferMillis).takeIf { it >= 0 } ?: 3
             row(R.string.dset_buffer, R.string.dset_buffer_summary,
-                choices(listOf("0,2 s", "0,5 s", "1 s", "1,5 s"), buffer) { settings.mediaAudioBufferMillis = buffers[it] })
+                choices(listOf(getString(R.string.dset_buffer_min), "0,2 s", "0,5 s", "1 s", "1,5 s"), buffer) {
+                    settings.mediaAudioBufferMillis = buffers[it]
+                    appliesOnReconnect()
+                })
         }
         // The voice that says other apps' commands to the phone's assistant (#71, #100): only for
         // the few apps that drive the assistant, so last, with the advanced options.

@@ -25,6 +25,13 @@ class MusicCodecPolicyTest {
     }
 
     @Test
+    fun `uncompressed music is forced over USB even if user chose AAC`() {
+        assertFalse(MusicCodecPolicy.useAac(choice = true, wireless = false, apBand = null))
+        assertFalse(MusicCodecPolicy.useAac(choice = true, wireless = false, apBand = ApBand.BAND_2GHZ))
+        assertFalse(MusicCodecPolicy.useAac(choice = true, wireless = false, apBand = ApBand.BAND_5GHZ))
+    }
+
+    @Test
     fun `the driver's own choice always wins`() {
         assertTrue(MusicCodecPolicy.useAac(choice = true, wireless = true, apBand = ApBand.BAND_5GHZ))
         assertFalse(MusicCodecPolicy.useAac(choice = false, wireless = true, apBand = ApBand.BAND_2GHZ))

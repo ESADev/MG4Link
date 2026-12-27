@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">აირჩიეთ 720p, თუ Android Auto უკავშირდება, მაგრამ გამოსახულება არ ჩანს. მოქმედებს შემდეგი კავშირიდან.</string>
     <string name="dset_video_fps">ვიდეოს კადრების სიხშირე</string>
     <string name="dset_video_fps_summary">60 fps უფრო გლუვ გამოსახულებას იძლევა (უმჯობესია USB-ით ან 5 GHz Wi-Fi-ით), მაგრამ მეტ ტელეფონისა და Wi-Fi რესურსს მოითხოვს. მოქმედებს შემდეგი კავშირიდან.</string>
+    <string name="dset_buffer_min">მინ</string>
 </resources>

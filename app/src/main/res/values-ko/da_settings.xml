@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Android Auto가 연결되지만 화면이 표시되지 않으면 720p를 선택하세요. 다음 연결부터 적용됩니다.</string>
     <string name="dset_video_fps">동영상 프레임 속도</string>
     <string name="dset_video_fps_summary">60 fps는 화면을 더 부드럽게 표시하지만(USB 또는 5 GHz Wi-Fi 권장), 휴대전화와 Wi-Fi 대역폭을 더 많이 사용합니다. 다음 연결부터 적용됩니다.</string>
+    <string name="dset_buffer_min">최소</string>
 </resources>

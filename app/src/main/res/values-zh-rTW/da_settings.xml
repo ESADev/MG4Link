@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">如果 Android Auto 已連線但沒有畫面，請選擇 720p。下次連線時生效。</string>
     <string name="dset_video_fps">影片幀率</string>
     <string name="dset_video_fps_summary">60 fps 畫面更流暢（建議 USB 或 5 GHz Wi-Fi），但會佔用更多手機效能與 Wi-Fi 頻寬。下次連線時生效。</string>
+    <string name="dset_buffer_min">最小</string>
 </resources>

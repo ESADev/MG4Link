@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Android Auto が接続されても映像が表示されない場合は、720p を選択してください。次の接続時に適用されます。</string>
     <string name="dset_video_fps">映像のフレームレート</string>
     <string name="dset_video_fps_summary">60 fps は映像がより滑らかになりますが（USB または 5 GHz Wi-Fi 推奨）、スマートフォンと Wi-Fi の負荷が増えます。次の接続時に適用されます。</string>
+    <string name="dset_buffer_min">最小</string>
 </resources>

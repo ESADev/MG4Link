@@ -32,6 +32,10 @@ class AdbVideoTestReceiver : BroadcastReceiver() {
             val id = intent.getIntExtra("resolutionId", settings.resolutionId)
             if (Settings.Resolution.values().any { it.id == id }) settings.resolutionId = id
         }
+        if (intent.hasExtra("fpsLimit")) {
+            val fps = intent.getIntExtra("fpsLimit", settings.fpsLimit)
+            if (fps == 30 || fps == 60) settings.fpsLimit = fps
+        }
         if (intent.hasExtra("lowLatency")) {
             settings.debugVideoLowLatency = intent.getBooleanExtra("lowLatency", false)
         }
@@ -115,7 +119,7 @@ class AdbVideoTestReceiver : BroadcastReceiver() {
             }
         }
         clusterTest(context, intent, settings)
-        AppLog.i("ADB video test: resolutionId=${settings.resolutionId} lowLatency=${settings.debugVideoLowLatency}")
+        AppLog.i("ADB video test: resolutionId=${settings.resolutionId} fpsLimit=${settings.fpsLimit} lowLatency=${settings.debugVideoLowLatency}")
     }
 
     /**

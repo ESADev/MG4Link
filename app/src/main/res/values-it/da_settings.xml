@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Scegli 720p se Android Auto si connette ma non compare alcuna immagine. Si applica alla prossima connessione.</string>
     <string name="dset_video_fps">Frequenza fotogrammi video</string>
     <string name="dset_video_fps_summary">60 fps rende il video più fluido (meglio via USB o Wi-Fi 5 GHz), ma consuma più risorse del telefono e banda Wi-Fi. Si applica alla prossima connessione.</string>
+    <string name="dset_buffer_min">Min</string>
 </resources>

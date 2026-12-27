@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">Válassza a 720p-t, ha az Android Auto csatlakozik, de nem jelenik meg kép. A következő csatlakozáskor lép életbe.</string>
     <string name="dset_video_fps">Videó képkockasebesség</string>
     <string name="dset_video_fps_summary">A 60 fps folyamatosabb képet ad (legjobb USB-n vagy 5 GHz-es Wi-Fi-n), de jobban terheli a telefont és a Wi-Fi-t. A következő csatlakozáskor lép életbe.</string>
+    <string name="dset_buffer_min">Min</string>
 </resources>

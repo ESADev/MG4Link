@@ -323,7 +323,12 @@ class VideoDecoder(
     // sat inside dequeueInputBuffer nothing else on the link was dispatched and the socket went
     // undrained, which turned a busy decoder into stalled audio and late keepalives. Frames are
     // copied on the way in because the transport reuses the buffer it hands us.
-    private class PendingFrame(var data: ByteArray, var size: Int, var arrivalNanos: Long)
+    private class PendingFrame(
+        var data: ByteArray,
+        var size: Int,
+        var arrivalNanos: Long,
+        var sourcePtsUs: Long = 0L,
+    )
     // Sized for up to 60 fps so switching 30 -> 60 fps and reconnecting without restarting the
     // process never leaves this singleton decoder's queue below INPUT_DEQUEUE_PATIENCE_MS (300 ms).
     private val frameQueueCapacity = VideoFeedQueuePolicy.capacityFor(60)
@@ -364,6 +369,15 @@ class VideoDecoder(
 
     // Scratch for the output thread's catch-up pass. Owned by that thread alone.
     private val readyIndices = IntArray(MAX_CATCHUP_SKIPS + 2)
+    private val readyPtsUs = LongArray(MAX_CATCHUP_SKIPS + 2)
+    private val ptsRingMask = 63
+    private val ptsRingKeys = java.util.concurrent.atomic.AtomicLongArray(64)
+    private val ptsRingValues = java.util.concurrent.atomic.AtomicLongArray(64)
+    private var ptsRingWriteIdx = 0
+    private var lastFedPtsUs = 0L
+    private var lastSrcPtsSeenUs = 0L
+    private var srcGapMinUs = Long.MAX_VALUE
+    private var srcGapMaxUs = 0L
 
     // Reuse buffers for older API levels to minimize GC pressure
     private var inputBuffers: Array<ByteBuffer>? = null
@@ -843,6 +857,12 @@ class VideoDecoder(
             lastLoggedFramesRendered = 0L
             lastLoggedFramesSkippedAtRender = 0L
             lastLoggedInputWaitMs = 0L
+            for (i in 0..ptsRingMask) ptsRingKeys.set(i, 0L)
+            ptsRingWriteIdx = 0
+            lastFedPtsUs = 0L
+            lastSrcPtsSeenUs = 0L
+            srcGapMinUs = Long.MAX_VALUE
+            srcGapMaxUs = 0L
             AppLog.i("Decoder stopped: $reason")
         }
     }
@@ -860,7 +880,7 @@ class VideoDecoder(
      * [notifyFrameDropped] for the shape of that ask and why it stays silent before the first
      * rendered frame.
      */
-    fun decode(buffer: ByteArray, offset: Int, size: Int) {
+    fun decode(buffer: ByteArray, offset: Int, size: Int, sourcePtsUs: Long = 0L) {
         synchronized(this) {
             // Input-side liveness: bytes are arriving from the phone right now.
             lastInputBytesReceivedMs = SystemClock.elapsedRealtime()
@@ -997,7 +1017,7 @@ class VideoDecoder(
 
             if (codec == null) return
 
-            enqueueForFeed(frameData, frameOffset, size)
+            enqueueForFeed(frameData, frameOffset, size, sourcePtsUs)
         }
     }
 
@@ -1005,7 +1025,7 @@ class VideoDecoder(
      * Copies a frame onto the feed queue. Returns immediately in every case - the caller is the
      * transport's read thread and must get back to the socket.
      */
-    private fun enqueueForFeed(frameData: ByteArray, frameOffset: Int, size: Int) {
+    private fun enqueueForFeed(frameData: ByteArray, frameOffset: Int, size: Int, sourcePtsUs: Long) {
         // An empty frame reaches the codec as nothing at all, so queueing it would only inflate
         // the fed count that the throughput line uses to say whether frames arrived.
         if (size <= 0) return
@@ -1018,6 +1038,7 @@ class VideoDecoder(
         // a few milliseconds, so timestamps taken there would give a dozen frames near-identical
         // values and flatten the cadence the codec sees.
         frame.arrivalNanos = System.nanoTime()
+        frame.sourcePtsUs = sourcePtsUs
 
         if (!frameQueue.offer(frame)) {
             // The codec has not taken a frame for as long as this queue holds. Drop the one that
@@ -1106,7 +1127,7 @@ class VideoDecoder(
             try {
                 if (!running || feedThread !== self || codec == null) continue
                 val buf = ByteBuffer.wrap(frame.data, 0, frame.size)
-                when (feedInputBuffer(buf, frame.arrivalNanos)) {
+                when (feedInputBuffer(buf, frame.arrivalNanos, frame.sourcePtsUs)) {
                     FeedResult.FED -> framesFed++
                     // Counted and answered where the real buffer capacity is known.
                     FeedResult.DROPPED_TOO_LARGE -> {}
@@ -1570,8 +1591,11 @@ class VideoDecoder(
 
             running = true
             clearFrameQueue()
+            for (i in 0..ptsRingMask) ptsRingKeys.set(i, 0L)
+            ptsRingWriteIdx = 0
+            lastFedPtsUs = 0L
             outputThread = Thread {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
                 LegacyOptimizer.setHighPriority()
                 outputThreadLoop()
             }.apply { name = "VideoDecoder-Output"; start() }
@@ -1580,7 +1604,7 @@ class VideoDecoder(
             // prior stop() left and exit at birth - after which every frame queues into a feed
             // queue nobody drains.
             val newFeedThread = Thread {
-                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
                 feedThreadLoop()
             }.apply { name = "VideoDecoder-Feed" }
             feedThread = newFeedThread
@@ -1724,7 +1748,18 @@ class VideoDecoder(
      * the codec as a frame of its own and corrupts the picture as surely as the loss it was
      * trying to avoid - that is what the old truncate-and-feed path did.
      */
-    private fun feedInputBuffer(buffer: ByteBuffer, arrivalNanos: Long): FeedResult {
+    private fun lookupSourcePtsUs(codecPtsUs: Long): Long {
+        if (codecPtsUs <= 0L) return 0L
+        for (i in 0..ptsRingMask) {
+            if (ptsRingKeys.get(i) == codecPtsUs) {
+                val value = ptsRingValues.get(i)
+                if (ptsRingKeys.get(i) == codecPtsUs) return value
+            }
+        }
+        return 0L
+    }
+
+    private fun feedInputBuffer(buffer: ByteBuffer, arrivalNanos: Long, sourcePtsUs: Long): FeedResult {
         val currentCodec = codec ?: return FeedResult.NO_INPUT_BUFFER
         try {
             var inputIndex = -1
@@ -1817,7 +1852,13 @@ class VideoDecoder(
             inputBuffer.put(buffer)
             inputBuffer.flip()
 
-            val pts = ((if (arrivalNanos > 0L) arrivalNanos else System.nanoTime()) - startTime) / 1000
+            val rawPts = ((if (arrivalNanos > 0L) arrivalNanos else System.nanoTime()) - startTime) / 1000
+            val pts = maxOf(rawPts, lastFedPtsUs + 1L)
+            lastFedPtsUs = pts
+            val slot = ptsRingWriteIdx++ and ptsRingMask
+            ptsRingKeys.set(slot, 0L)
+            ptsRingValues.set(slot, sourcePtsUs)
+            ptsRingKeys.set(slot, pts)
 
             currentCodec.queueInputBuffer(inputIndex, 0, inputBuffer.limit(), pts, flags)
             if (isKeyframe) {
@@ -1872,11 +1913,18 @@ class VideoDecoder(
 
         val renderedFps = rendered * 1000 / elapsed
         val fedFps = fed * 1000 / elapsed
+        val srcGapSuffix = if (srcGapMaxUs > 0L && srcGapMinUs <= srcGapMaxUs) {
+            ", srcGap=${srcGapMinUs / 1000L}..${srcGapMaxUs / 1000L}ms"
+        } else {
+            ""
+        }
+        srcGapMinUs = Long.MAX_VALUE
+        srcGapMaxUs = 0L
         if (dropped > 0 || skipped > 0 || inputWait > 50 || AppLog.LOG_DEBUG) {
             AppLog.i(
                 "Throughput over ${elapsed}ms: rendered=$rendered (${renderedFps}fps), " +
                     "fed=$fed (${fedFps}fps), dropped=$dropped, skipped=$skipped, " +
-                    "inputWait=${inputWait}ms, codec=$currentCodecName"
+                    "inputWait=${inputWait}ms, codec=$currentCodecName$srcGapSuffix"
             )
         }
         reportBackpressure(elapsed, inputWait, dropped)
@@ -1917,9 +1965,23 @@ class VideoDecoder(
      */
     private fun outputThreadLoop() {
         AppLog.i("Output thread started")
-        val pacer = if (Build.VERSION.SDK_INT >= 21 && settings.viewMode == Settings.ViewMode.SURFACE)
-            FrameReleasePacer(settings.displayRefreshRate) else null
-        fun releaseFrame(codec: MediaCodec, index: Int): Boolean {
+        // Render directly on the next real VSync without passing a future timestamp to
+        // SurfaceFlinger. On Android 9 head units whose physical panel refresh differs from
+        // DispSync's reported 60.00 Hz (MG4 eDP-1 is 58.50 Hz / 17.095 ms), passing a future
+        // renderTimestampNs causes queue latency to drift +0.8 ms/frame until SurfaceFlinger
+        // silently drops a frame and freezes for 4 VSyncs (68.4 ms) every ~0.67 s.
+        fun releaseFrame(codec: MediaCodec, index: Int, sourcePtsUs: Long): Boolean {
+            if (sourcePtsUs > 0L) {
+                val prev = lastSrcPtsSeenUs
+                if (prev in 1 until sourcePtsUs) {
+                    val deltaUs = sourcePtsUs - prev
+                    if (deltaUs in 1_000L..500_000L) {
+                        if (deltaUs < srcGapMinUs) srcGapMinUs = deltaUs
+                        if (deltaUs > srcGapMaxUs) srcGapMaxUs = deltaUs
+                    }
+                }
+                lastSrcPtsSeenUs = sourcePtsUs
+            }
             // Parked: decoded to keep the stream current, nothing is shown. Counted as delivered,
             // or the stall watchdog sees no frame and restarts the decoder over and over.
             if (parked && !onTile) {
@@ -1952,17 +2014,7 @@ class VideoDecoder(
             }
             // A newer frame than the one kept back for the rescale: that one is no longer needed.
             if (deferredFrame != null) dropDeferredFrame(codec)
-            if (pacer == null) {
-                codec.releaseOutputBuffer(index, true)
-                return true
-            }
-            val target = pacer.schedule(System.nanoTime())
-            if (target == null) {
-                codec.releaseOutputBuffer(index, false)
-                framesSkippedAtRender++
-                return false
-            }
-            codec.releaseOutputBuffer(index, target)
+            codec.releaseOutputBuffer(index, true)
             return true
         }
 
@@ -1997,12 +2049,14 @@ class VideoDecoder(
                     // on SurfaceView, and only a genuine burst - the one
                     // that arrives after silence, dozens deep - reaches the discard path.
                     readyIndices[0] = outputIndex
+                    readyPtsUs[0] = bufferInfo.presentationTimeUs
                     var readyCount = 1
                     var passes = 0
                     while (readyCount <= MAX_CATCHUP_SKIPS && passes < MAX_CATCHUP_SKIPS * 2) {
                         passes++
                         val readyIndex = currentCodec.dequeueOutputBuffer(bufferInfo, 0L)
                         if (readyIndex >= 0) {
+                            readyPtsUs[readyCount] = bufferInfo.presentationTimeUs
                             readyIndices[readyCount++] = readyIndex
                         } else if (readyIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             handleOutputFormatChange(currentCodec.outputFormat)
@@ -2012,14 +2066,13 @@ class VideoDecoder(
                     }
 
                     var alsoRendered = 0
-                    val firstToRender = if (readyCount > 2)
-                        readyCount - if (pacer != null) 2 else 1 else 0
+                    val firstToRender = if (readyCount > 2) readyCount - 1 else 0
                     for (i in 0 until firstToRender) {
                         currentCodec.releaseOutputBuffer(readyIndices[i], false)
                     }
                     framesSkippedAtRender += firstToRender
                     for (i in firstToRender until readyCount - 1) {
-                        if (releaseFrame(currentCodec, readyIndices[i])) alsoRendered++
+                        if (releaseFrame(currentCodec, readyIndices[i], lookupSourcePtsUs(readyPtsUs[i]))) alsoRendered++
                     }
                     // These went to the surface too, so they belong in the rendered rate; counting
                     // only the last one would understate it by half whenever the pipeline sits one
@@ -2027,8 +2080,9 @@ class VideoDecoder(
                     framesRendered += alsoRendered
                     framesRenderedThisSession += alsoRendered
                     val renderIndex = readyIndices[readyCount - 1]
+                    val renderCodecPtsUs = readyPtsUs[readyCount - 1]
 
-                    if (!releaseFrame(currentCodec, renderIndex)) continue
+                    if (!releaseFrame(currentCodec, renderIndex, lookupSourcePtsUs(renderCodecPtsUs))) continue
                     lastFrameRenderedMs = SystemClock.elapsedRealtime()
                     if (unparkedWithoutFrameAtMs != 0L) {
                         AppLog.i("Picture back ${lastFrameRenderedMs - unparkedWithoutFrameAtMs}ms after the unpark")

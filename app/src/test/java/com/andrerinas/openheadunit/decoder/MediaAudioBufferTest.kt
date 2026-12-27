@@ -7,6 +7,7 @@ class MediaAudioBufferTest {
     @Test
     fun sanitizeFallsBackToDefault() {
         assertEquals(MediaAudioBuffer.DEFAULT_MILLIS, MediaAudioBuffer.sanitize(250))
+        assertEquals(0, MediaAudioBuffer.sanitize(0))
         assertEquals(200, MediaAudioBuffer.sanitize(200))
         assertEquals(500, MediaAudioBuffer.sanitize(500))
         assertEquals(750, MediaAudioBuffer.sanitize(750))
@@ -41,6 +42,19 @@ class MediaAudioBufferTest {
         // 48000 * 2 * 2 * 0.2s = 38400 start; capacity adds 100ms headroom → 57600
         assertEquals(38_400, plan.startBytes)
         assertEquals(57_600, plan.trackBufferBytes)
+    }
+
+    @Test
+    fun zeroMsPresetUsesLowLatencyPlan() {
+        val plan = MediaAudioBuffer.plan(
+            isMedia = true,
+            sampleRate = 48_000,
+            channels = 2,
+            minBufferBytes = 9_232,
+            mediaMillis = 0,
+        )
+        assertEquals(maxOf(9_232 * 4, 16 * 1024), plan.trackBufferBytes)
+        assertEquals(maxOf(9_232, 4 * 1024), plan.startBytes)
     }
 
     @Test

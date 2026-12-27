@@ -161,10 +161,11 @@ internal class AapControlMedia(
         // Audio window: tight on USB for low A/V latency, scaled to the chosen Wi-Fi jitter buffer
         // on MEDIA so the phone does not burst far ahead of what the speakers play.
         if (!aapTransport.isWireless) {
-            return if (channel == Channel.ID_AUD) 4 else 8
+            return if (channel == Channel.ID_AUD) 2 else 8
         }
         if (channel == Channel.ID_AUD) {
             return when {
+                aapTransport.settings.mediaAudioBufferMillis <= 0 -> 3
                 aapTransport.settings.mediaAudioBufferMillis <= 250 -> 8
                 aapTransport.settings.mediaAudioBufferMillis <= 500 -> 16
                 else -> 30

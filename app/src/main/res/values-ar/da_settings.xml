@@ -101,4 +101,5 @@
     <string name="dset_video_res_summary">اختر 720p إذا اتصل Android Auto ولم تظهر الصورة. يسري الإعداد عند الاتصال التالي.</string>
     <string name="dset_video_fps">معدل إطارات الفيديو</string>
     <string name="dset_video_fps_summary">60 fps يوفر فيديو أكثر سلاسة (يفضل عبر USB أو Wi-Fi 5 GHz)، لكنه يستهلك طاقة أكبر من الهاتف وعرض نطاق Wi-Fi. يسري عند الاتصال التالي.</string>
+    <string name="dset_buffer_min">الأدنى</string>
 </resources>

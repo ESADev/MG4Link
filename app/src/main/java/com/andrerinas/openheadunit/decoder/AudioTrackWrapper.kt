@@ -10,12 +10,9 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.audiofx.Equalizer
 import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
 import android.os.Process
 import com.andrerinas.openheadunit.aap.protocol.Channel
 import com.andrerinas.openheadunit.utils.AppLog
-import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
@@ -54,26 +51,17 @@ class AudioTrackWrapper(
         private const val PLAYING_WINDOW_MS = 3_000L
         private const val AUDIO_BUFFER_POOL_LIMIT = 16
         private const val MIN_POOLED_AUDIO_BUFFER_SIZE = 4096
-        private const val INPUT_BUFFER_POLL_MS = 100L
-        private const val INPUT_BUFFER_WAIT_MAX_MS = 1_500L
-        /** Floor for wired USB media AudioTrack (~106 ms at 48 kHz stereo 16-bit, matching stock AllGo 0x5000). */
-        private const val USB_MEDIA_MIN_BUFFER_BYTES = 20_480
+        private const val AAC_INPUT_TIMEOUT_US = 20_000L
+        private const val AAC_OUTPUT_FIRST_TIMEOUT_US = 10_000L
+        private const val AAC_INPUT_MAX_ATTEMPTS = 10
+        private const val AAC_MAX_FORMAT_CHANGES = 4
     }
 
     private val audioTrack: AudioTrack?
     private var decoder: MediaCodec? = null
-    private var codecHandlerThread: HandlerThread? = null
-    private val freeInputBuffers = LinkedBlockingQueue<Int>()
-    private val writeExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            r.run()
-        }, "AudioAacWrite")
-    }
-    private val writeSemaphore = java.util.concurrent.Semaphore(
-        if (mediaBufferMillis == 0 && channelId == Channel.ID_AUD) 2 else 3
-    )
+    private val codecBufferInfo = MediaCodec.BufferInfo()
     private var equalizer: Equalizer? = null
+    @Volatile private var musicTrackStopped = false
 
     // Limit queue capacity to provide backpressure to the network thread if audio playback is slow
     private val dataQueue = if (audioQueueCapacity > 0)
@@ -263,95 +251,13 @@ class AudioTrackWrapper(
             format.setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(csd))
 
             decoder = MediaCodec.createDecoderByType(mime)
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                // Use a HandlerThread for the codec callback but set its priority to AUDIO
-                // to prevent it from being starved by the video decoder.
-                codecHandlerThread = object : HandlerThread("AacCodecThread") {
-                    override fun onLooperPrepared() {
-                        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                    }
-                }
-                codecHandlerThread!!.start()
-
-                val callback = object : MediaCodec.Callback() {
-                    override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
-                        freeInputBuffers.offer(index)
-                    }
-
-                    override fun onOutputBufferAvailable(
-                        codec: MediaCodec,
-                        index: Int,
-                        info: MediaCodec.BufferInfo
-                    ) {
-                        try {
-                            if (!isRunning) return
-                            val outputBuffer = codec.getOutputBuffer(index)
-                            if (outputBuffer != null && info.size > 0) {
-                                // Pooled: about 47 decoded buffers a second would each be a new array.
-                                val size = info.size
-                                val chunk = audioBufferPool.copyOf(outputBuffer, info.offset, size)
-                                outputBuffer.clear()
-
-                                writeSemaphore.acquire()
-                                if (!isRunning) {
-                                    audioBufferPool.recycle(chunk)
-                                    writeSemaphore.release()
-                                    codec.releaseOutputBuffer(index, false)
-                                    return
-                                }
-                                // Write to AudioTrack or Mixer using executor
-                                try {
-                                    writeExecutor.submit {
-                                        try {
-                                            if (isRunning) writeToTrack(chunk, size)
-                                        } catch (e: Exception) {
-                                            AppLog.e("Error writing decoded AAC to AudioTrack", e)
-                                        } finally {
-                                            audioBufferPool.recycle(chunk)
-                                            writeSemaphore.release()
-                                        }
-                                    }
-                                } catch (e: java.util.concurrent.RejectedExecutionException) {
-                                    audioBufferPool.recycle(chunk)
-                                    writeSemaphore.release()
-                                }
-                            }
-                            codec.releaseOutputBuffer(index, false)
-                        } catch (e: Exception) {
-                            AppLog.e("Error processing AAC output", e)
-                            if (e is InterruptedException) {
-                                Thread.currentThread().interrupt()
-                            }
-                        }
-                    }
-
-                    override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
-                        AppLog.e("AAC Codec Error", e)
-                    }
-
-                    override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
-                        AppLog.i("AAC Output Format Changed: $format")
-                    }
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val handler = Handler(codecHandlerThread!!.looper)
-                    decoder!!.setCallback(callback, handler)
-                } else {
-                    decoder!!.setCallback(callback)
-                }
-            }
-
             decoder?.configure(format, null, null, 0)
             decoder?.start()
-            AppLog.i("AAC Decoder started for $sampleRate Hz, $channels channels (Async)")
+            AppLog.i("AAC Decoder started for $sampleRate Hz, $channels channels (Sync)")
         } catch (e: Exception) {
             AppLog.e("Failed to init AAC decoder", e)
             runCatching { decoder?.release() }
             decoder = null
-            runCatching { codecHandlerThread?.quitSafely() }
-            codecHandlerThread = null
         }
     }
 
@@ -380,7 +286,7 @@ class AudioTrackWrapper(
                 bytesWrittenBeforePlay += result
                 if (bytesWrittenBeforePlay >= mediaJitterStartBytes) {
                     synchronized(trackLock) {
-                        if (isRunning && !mediaPlaybackStarted) {
+                        if (isRunning && !musicTrackStopped && !mediaPlaybackStarted) {
                             track.play()
                             mediaPlaybackStarted = true
                             AppLog.i(
@@ -403,15 +309,13 @@ class AudioTrackWrapper(
                 val chunk = dataQueue.poll(200, TimeUnit.MILLISECONDS)
                 if (chunk != null) {
                     try {
-                        if (isAac && decoder != null) {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                                queueInput(chunk.data, chunk.size)
-                            } else {
+                        if (isRunning) {
+                            if (isAac && decoder != null) {
                                 decodeSync(chunk.data, chunk.size)
+                            } else {
+                                // PCM path - direct write in this high-priority thread
+                                writeToTrack(chunk.data, chunk.size)
                             }
-                        } else {
-                            // PCM path - direct write in this high-priority thread
-                            writeToTrack(chunk.data, chunk.size)
                         }
                     } finally {
                         recycleAudioBuffer(chunk.data)
@@ -430,70 +334,78 @@ class AudioTrackWrapper(
         AppLog.i("AudioTrackWrapper thread finished.")
     }
 
-    @Suppress("DEPRECATION")
     private fun decodeSync(inputData: ByteArray, size: Int) {
+        if (!isRunning) return
+        val dec = this.decoder ?: return
         try {
-            val dec = this.decoder ?: return
-            val inputIndex = dec.dequeueInputBuffer(200000)
-            if (inputIndex >= 0) {
-                val inputBuffer = dec.inputBuffers[inputIndex]
-                inputBuffer.clear()
-                inputBuffer.put(inputData, 0, size)
-                dec.queueInputBuffer(inputIndex, 0, size, 0, 0)
-            }
-
-            val info = MediaCodec.BufferInfo()
-            var outputIndex = dec.dequeueOutputBuffer(info, 0)
-            while (outputIndex >= 0) {
-                val outputBuffer = dec.outputBuffers[outputIndex]
-                val size = info.size
-                val chunk = audioBufferPool.copyOf(outputBuffer, info.offset, size)
-                try {
-                    writeToTrack(chunk, size)
-                } finally {
-                    audioBufferPool.recycle(chunk)
+            var queued = false
+            var attempt = 0
+            while (isRunning && attempt < AAC_INPUT_MAX_ATTEMPTS) {
+                attempt++
+                val inputIndex = dec.dequeueInputBuffer(AAC_INPUT_TIMEOUT_US)
+                if (inputIndex >= 0) {
+                    val inputBuffer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        dec.getInputBuffer(inputIndex)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        dec.inputBuffers[inputIndex]
+                    }
+                    if (inputBuffer != null) {
+                        inputBuffer.clear()
+                        inputBuffer.put(inputData, 0, size)
+                        dec.queueInputBuffer(inputIndex, 0, size, 0, 0)
+                        queued = true
+                    }
+                    break
+                } else {
+                    drainDecoderOutputs(dec, firstTimeoutUs = 5_000L)
                 }
-                dec.releaseOutputBuffer(outputIndex, false)
-                outputIndex = dec.dequeueOutputBuffer(info, 0)
             }
+            if (!queued) {
+                if (isRunning) AppLog.w("AAC Input Buffer timeout - dropping frame")
+                return
+            }
+            drainDecoderOutputs(dec, firstTimeoutUs = AAC_OUTPUT_FIRST_TIMEOUT_US)
         } catch (e: Exception) {
             AppLog.e("Error in decodeSync", e)
         }
     }
 
-    @Throws(InterruptedException::class)
-    private fun queueInput(inputData: ByteArray, size: Int) {
-        try {
-            // Wait for input buffer (with timeout to avoid deadlock if codec dies)
-            // Restore to 200ms to prevent dropping frames under load
-            // The phone sends music in bursts at stream start; while the AudioTrack is full the
-            // codec holds its buffers back. Waiting it out (the queue in front absorbs the burst)
-            // is better than dropping frames, which was the stutter heard at every start.
-            var inputIndex: Int? = null
-            var waitedMs = 0L
-            while (inputIndex == null && isRunning && waitedMs < INPUT_BUFFER_WAIT_MAX_MS) {
-                inputIndex = freeInputBuffers.poll(INPUT_BUFFER_POLL_MS, TimeUnit.MILLISECONDS)
-                waitedMs += INPUT_BUFFER_POLL_MS
-            }
-
-            if (inputIndex != null && inputIndex >= 0) {
-                val inputBuffer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    decoder?.getInputBuffer(inputIndex)
-                } else {
-                    @Suppress("DEPRECATION")
-                    decoder?.inputBuffers?.get(inputIndex)
+    private fun drainDecoderOutputs(dec: MediaCodec, firstTimeoutUs: Long) {
+        var timeoutUs = firstTimeoutUs
+        var formatChanges = 0
+        while (isRunning) {
+            val outputIndex = dec.dequeueOutputBuffer(codecBufferInfo, timeoutUs)
+            when {
+                outputIndex >= 0 -> {
+                    try {
+                        val outputBuffer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            dec.getOutputBuffer(outputIndex)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            dec.outputBuffers[outputIndex]
+                        }
+                        val outSize = codecBufferInfo.size
+                        if (outputBuffer != null && outSize > 0) {
+                            val chunk = audioBufferPool.copyOf(outputBuffer, codecBufferInfo.offset, outSize)
+                            try {
+                                writeToTrack(chunk, outSize)
+                            } finally {
+                                audioBufferPool.recycle(chunk)
+                            }
+                        }
+                    } finally {
+                        dec.releaseOutputBuffer(outputIndex, false)
+                    }
+                    timeoutUs = 0L
                 }
-
-                inputBuffer?.clear()
-                inputBuffer?.put(inputData, 0, size)
-                decoder?.queueInputBuffer(inputIndex, 0, size, 0, 0)
-            } else {
-                AppLog.w("AAC Input Buffer timeout (${INPUT_BUFFER_WAIT_MAX_MS}ms) - dropping frame")
+                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    AppLog.i("AAC Output Format Changed: ${dec.outputFormat}")
+                    if (++formatChanges > AAC_MAX_FORMAT_CHANGES) break
+                }
+                outputIndex == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> continue
+                else -> break
             }
-        } catch (e: InterruptedException) {
-            throw e
-        } catch (e: Exception) {
-            AppLog.e("Error queuing AAC input", e)
         }
     }
 
@@ -548,7 +460,6 @@ class AudioTrackWrapper(
         val fallbackBytes = maxOf(sampleRateInHz * channelCount * (if (bitDepth == 16) 2 else 1) / 10, 4096)
         val bufferSize = when {
             mediaTrackBytes > 0 -> maxOf(if (minBufferSize > 0) minBufferSize * 2 else 0, mediaTrackBytes)
-            channelId == Channel.ID_AUD -> maxOf(if (minBufferSize > 0) minBufferSize * multiplier else 0, USB_MEDIA_MIN_BUFFER_BYTES)
             else -> if (minBufferSize > 0) minBufferSize * multiplier else fallbackBytes
         }
 
@@ -623,12 +534,39 @@ class AudioTrackWrapper(
                 .setEncoding(dataFormat)
                 .build()
 
-            AudioTrack.Builder()
-                .setAudioAttributes(audioAttributes)
-                .setAudioFormat(audioFormat)
-                .setBufferSizeInBytes(bufferSize)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
+            val wantLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                channelId == Channel.ID_AUD && mediaTrackBytes == 0 && !attachHwDspEqualizer
+            val track = if (wantLowLatency) {
+                try {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(audioAttributes)
+                        .setAudioFormat(audioFormat)
+                        .setBufferSizeInBytes(bufferSize)
+                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                } catch (e: Exception) {
+                    AppLog.w("AudioTrackWrapper: LOW_LATENCY rejected (${e.message}), falling back to default")
+                    AudioTrack.Builder()
+                        .setAudioAttributes(audioAttributes)
+                        .setAudioFormat(audioFormat)
+                        .setBufferSizeInBytes(bufferSize)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                }
+            } else {
+                AudioTrack.Builder()
+                    .setAudioAttributes(audioAttributes)
+                    .setAudioFormat(audioFormat)
+                    .setBufferSizeInBytes(bufferSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            }
+            AppLog.i(
+                "AudioTrack created: channel=$channelId bufferFrames=${track.bufferSizeInFrames} " +
+                    "perfMode=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) track.performanceMode else -1}"
+            )
+            track
         } else {
             @Suppress("DEPRECATION")
             AudioTrack(
@@ -695,7 +633,7 @@ class AudioTrackWrapper(
 
     fun flushForTrackChange() {
         synchronized(trackLock) {
-            if (!isRunning) return
+            if (!isRunning || musicTrackStopped) return
             drainQueuedAudio()
             val track = audioTrack ?: return
             try {
@@ -743,12 +681,26 @@ class AudioTrackWrapper(
 
     fun stopPlayback() {
         isRunning = false
+        if (channelId == Channel.ID_AUD) {
+            synchronized(trackLock) {
+                if (!musicTrackStopped) {
+                    musicTrackStopped = true
+                    audioTrack?.let { track ->
+                        runCatching {
+                            track.pause()
+                            track.flush()
+                            track.stop()
+                        }.onFailure { AppLog.e("Error stopping music audio track", it) }
+                    }
+                }
+            }
+        }
         this.interrupt()
     }
 
     private fun cleanup() {
-        // Clear any stale interrupt flag left by stopPlayback() so awaitTermination() and
-        // voice/guidance drain are never aborted prematurely.
+        // Clear any stale interrupt flag left by stopPlayback() so voice/guidance drain is never
+        // aborted prematurely.
         Thread.interrupted()
         isRunning = false
         voiceCapture?.close()
@@ -757,58 +709,31 @@ class AudioTrackWrapper(
         drainQueuedAudio()
         audioBufferPool.clear()
 
+        // 1. Stop and release the synchronous AAC decoder (only accessed on this thread).
+        val dec = decoder
+        decoder = null
+        if (dec != null) {
+            runCatching { dec.stop() }.onFailure { AppLog.e("Error stopping audio decoder", it) }
+            runCatching { dec.release() }.onFailure { AppLog.e("Error releasing audio decoder", it) }
+        }
+
         if (channelId == Channel.ID_AUD) {
-            // For music (ID_AUD): pause+flush+stop AudioTrack FIRST to unblock any in-flight
-            // native track.write() on AudioAacWrite, release semaphore permits so AacCodecThread
-            // cannot deadlock in writeSemaphore.acquire(), then stop decoder and await executor
-            // termination before releasing AudioTrack.
             synchronized(trackLock) {
-                val track = audioTrack
-                if (track != null) {
-                    try {
-                        track.pause()
-                        track.flush()
-                        track.stop()
-                    } catch (e: Exception) {
-                        AppLog.e("Error stopping music audio track", e)
+                if (!musicTrackStopped) {
+                    musicTrackStopped = true
+                    audioTrack?.let { track ->
+                        try {
+                            track.pause()
+                            track.flush()
+                            track.stop()
+                        } catch (e: Exception) {
+                            AppLog.e("Error stopping music audio track", e)
+                        }
                     }
                 }
             }
-            writeSemaphore.release(8)
-            val dec = decoder
-            decoder = null
-            if (dec != null) {
-                runCatching { dec.stop() }.onFailure { AppLog.e("Error stopping audio decoder", it) }
-                runCatching { dec.release() }.onFailure { AppLog.e("Error releasing audio decoder", it) }
-            }
-            writeExecutor.shutdownNow()
-            try {
-                writeExecutor.awaitTermination(500, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {}
         } else {
-            // 1. Stop the decoder to stop producing new output buffers
-            writeSemaphore.release(8)
-            val dec = decoder
-            decoder = null
-            if (dec != null) {
-                runCatching { dec.stop() }.onFailure { AppLog.e("Error stopping audio decoder", it) }
-                runCatching { dec.release() }.onFailure { AppLog.e("Error releasing audio decoder", it) }
-            }
-
-            // 2. Wait for AAC writes that were already submitted to the executor
-            writeExecutor.shutdown()
-            try {
-                if (!writeExecutor.awaitTermination(1, TimeUnit.SECONDS)) {
-                    AppLog.w("Audio write executor did not terminate in time")
-                    writeExecutor.shutdownNow()
-                    writeExecutor.awaitTermination(300, TimeUnit.MILLISECONDS)
-                }
-            } catch (e: InterruptedException) {
-                AppLog.w("Audio write executor interrupted during shutdown")
-                writeExecutor.shutdownNow()
-            }
-
-            // 3. Stop the AudioTrack: voice/guidance (ID_AU1/ID_AU2) drains gracefully via stop()
+            // 2. Stop the AudioTrack: voice/guidance (ID_AU1/ID_AU2) drains gracefully via stop()
             // so the last syllable is never clipped.
             val track = synchronized(trackLock) { audioTrack }
             if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
@@ -838,7 +763,7 @@ class AudioTrackWrapper(
             }
         }
 
-        // 4. Release Equalizer & AudioTrack
+        // 3. Release Equalizer & AudioTrack
         synchronized(trackLock) {
             try {
                 equalizer?.release()
@@ -849,18 +774,6 @@ class AudioTrackWrapper(
             } catch (e: Exception) {
                 AppLog.e("Error releasing audio track", e)
             }
-        }
-
-        // 5. Clean up the codec handler thread
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) {
-                codecHandlerThread?.quitSafely()
-            } else {
-                codecHandlerThread?.quit()
-            }
-            codecHandlerThread = null
-        } catch (e: Exception) {
-            AppLog.e("Error quitting codec thread", e)
         }
     }
 
