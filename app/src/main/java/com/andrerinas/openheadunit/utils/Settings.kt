@@ -346,7 +346,10 @@ class Settings(private val context: Context, private val store: SharedPreference
      */
     var extraMap: Boolean
         get() = prefs.getBoolean("extra-map", true)
-        set(value) { prefs.edit().putBoolean("extra-map", value).putInt("cluster-refusals", 0).apply() }
+        set(value) {
+            prefs.edit().putBoolean("extra-map", value).putInt("cluster-refusals", 0).apply()
+            com.andrerinas.openheadunit.aap.ClusterSinkProbe.resetAuxiliaryFallback()
+        }
 
     /**
      * Where the extra map shows: [MAP_TARGET_CLUSTER] on the instrument cluster's navigation page,
@@ -355,7 +358,10 @@ class Settings(private val context: Context, private val store: SharedPreference
      */
     var mapTarget: Int
         get() = prefs.getInt("map-target", defaultMapTarget())
-        set(value) { prefs.edit().putInt("map-target", value).putInt("cluster-refusals", 0).apply() }
+        set(value) {
+            prefs.edit().putInt("map-target", value).putInt("cluster-refusals", 0).apply()
+            com.andrerinas.openheadunit.aap.ClusterSinkProbe.resetAuxiliaryFallback()
+        }
 
     /** Size of the tile last lent ([com.andrerinas.openheadunit.aap.ProjectionTileService]), 0 when none. */
     var tileWidth: Int
@@ -364,6 +370,10 @@ class Settings(private val context: Context, private val store: SharedPreference
     var tileHeight: Int
         get() = prefs.getInt("tile-height", 0)
         set(value) { prefs.edit().putInt("tile-height", value).apply() }
+
+    fun setTileSize(width: Int, height: Int) {
+        prefs.edit().putInt("tile-width", width).putInt("tile-height", height).apply()
+    }
 
     /** Sessions in a row the phone dropped right after the cluster display was declared; counted
      *  per declared shape, so a new tile size or a new build's geometry tries again. */
@@ -441,6 +451,7 @@ class Settings(private val context: Context, private val store: SharedPreference
         set(value) {
             prefs.edit().putBoolean(KEY_PHONE_PROFILES, value).apply()
             PhoneProfiles.optionChanged(context, value)
+            com.andrerinas.openheadunit.aap.ClusterSinkProbe.resetAuxiliaryFallback()
             // A phone's own Start with the car counts only with the option on.
             syncAutoStartOnBootToDeviceStorage(context, startsWithCar(context))
         }

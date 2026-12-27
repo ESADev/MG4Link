@@ -423,6 +423,12 @@ internal class AapControlService(
                 context, request.phoneName, deviceName, instanceId)
         }
 
+        val phoneKey = address
+            ?: instanceId
+            ?: request.phoneName.takeIf { it.isNotBlank() && !com.andrerinas.openheadunit.utils.BluetoothHelper.isGenericPhoneName(it) }
+            ?: deviceName?.takeIf { it.isNotBlank() && !com.andrerinas.openheadunit.utils.BluetoothHelper.isGenericPhoneName(it) }
+        ClusterSinkProbe.onPhoneConnected(phoneKey)
+
         val msg = ServiceDiscoveryResponse(context)
         aapTransport.advertisedVideoResolutions = msg.videoResolutions
         aapTransport.send(msg)

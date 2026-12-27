@@ -186,4 +186,77 @@ class ClusterSinkDeclarationTest {
         assertEquals(listOf(80, 80, 100, 120, 140, 160, 200, 240),
             listOf(35, 50, 65, 75, 85, 100, 125, 150).map { ClusterSinkProbe.densityOfPercent(it) })
     }
+
+    @Test fun `forTile declares DISPLAY_TYPE_AUXILIARY, KEYCODE_NAVIGATION, multi-config and touchscreen`() {
+        ClusterSinkProbe.resetAuxiliaryFallback()
+        val services = mutableListOf<Control.Service>()
+        val configs = ClusterGeometry.tileConfigs(1784, 410)
+        ClusterSinkProbe.declare(
+            services,
+            enabled = true,
+            nowMs = 100,
+            layout = configs.first(),
+            theme = ClusterSinkProbe.THEME_AUTOMATIC,
+            density = 160,
+            forTile = true,
+            configs = configs,
+        )
+        val sinkService = WireFields.parseFrom(services.first { it.id == ClusterSinkProbe.CHANNEL }.toByteArray())
+        val sink = WireFields.parseFrom(sinkService.getField(3).lengthDelimitedList.single())
+        assertEquals(2L, sink.getField(7).varintList.single()) // DISPLAY_TYPE_AUXILIARY
+        assertEquals(65538L, sink.getField(8).varintList.single()) // KEYCODE_NAVIGATION
+        assertEquals(2, sink.getField(4).lengthDelimitedList.size) // 1080p + 720p fallback
+        assertTrue(ClusterSinkProbe.isAuxiliaryActive)
+
+        val inputService = WireFields.parseFrom(services.first { it.id == ClusterSinkProbe.INPUT_CHANNEL }.toByteArray())
+        val input = WireFields.parseFrom(inputService.getField(4).lengthDelimitedList.single())
+        assertTrue(input.hasField(2)) // touchscreen declared for AUXILIARY
+        val touch = WireFields.parseFrom(input.getField(2).lengthDelimitedList.single())
+        assertEquals(1784L, touch.getField(1).varintList.single())
+        assertEquals(410L, touch.getField(2).varintList.single())
+    }
+
+    @Test fun `liveUiConfig omits ui_theme for automatic or protocol under 4_3 and preserves forced themes on 4_3+`() {
+        val layout = ClusterGeometry.forTileInFrame(1000, 410, ClusterGeometry.RES_1920x1080)
+        val autoCfg = ClusterSinkProbe.liveUiConfig(layout, ClusterSinkProbe.THEME_AUTOMATIC, protocolAtLeast43 = true)
+        assertFalse(autoCfg.hasUiTheme())
+        assertEquals(460, autoCfg.margins.left)
+        assertEquals(460, autoCfg.margins.right)
+        assertEquals(335, autoCfg.margins.top)
+        assertEquals(335, autoCfg.margins.bottom)
+
+        val darkCfg43 = ClusterSinkProbe.liveUiConfig(layout, ClusterSinkProbe.THEME_DARK, protocolAtLeast43 = true)
+        assertTrue(darkCfg43.hasUiTheme())
+        assertEquals(2, darkCfg43.uiTheme)
+
+        val darkCfgLegacy = ClusterSinkProbe.liveUiConfig(layout, ClusterSinkProbe.THEME_DARK, protocolAtLeast43 = false)
+        assertFalse(darkCfgLegacy.hasUiTheme())
+    }
+
+    @Test fun `auxiliary refusal falls back to CLUSTER per phone without downgrading another phone`() {
+        ClusterSinkProbe.resetAuxiliaryFallback()
+        val configs = ClusterGeometry.tileConfigs(1784, 410)
+
+        // Phone A fails to stream on AUXILIARY for >= MAP_WAIT_MS -> falls back to CLUSTER on next connect.
+        ClusterSinkProbe.onPhoneConnected("AA:BB:CC:DD:EE:01")
+        val servicesA1 = mutableListOf<Control.Service>()
+        ClusterSinkProbe.declare(servicesA1, enabled = true, nowMs = 1_000, layout = configs.first(), forTile = true, configs = configs)
+        assertEquals(ClusterSinkProbe.DISPLAY_TYPE_AUXILIARY, ClusterSinkProbe.declaredDisplayType)
+        ClusterSinkProbe.logSummary(1_000 + ProjectionTilePolicy.MAP_WAIT_MS)
+
+        val servicesA2 = mutableListOf<Control.Service>()
+        ClusterSinkProbe.declare(servicesA2, enabled = true, nowMs = 20_000, layout = configs.first(), forTile = true, configs = configs)
+        assertEquals(ClusterSinkProbe.DISPLAY_TYPE_CLUSTER, ClusterSinkProbe.declaredDisplayType)
+        ClusterSinkProbe.logSummary(25_000)
+
+        // Phone B connects next -> still gets AUXILIARY.
+        ClusterSinkProbe.onPhoneConnected("AA:BB:CC:DD:EE:02")
+        val servicesB = mutableListOf<Control.Service>()
+        ClusterSinkProbe.declare(servicesB, enabled = true, nowMs = 30_000, layout = configs.first(), forTile = true, configs = configs)
+        assertEquals(ClusterSinkProbe.DISPLAY_TYPE_AUXILIARY, ClusterSinkProbe.declaredDisplayType)
+        ClusterSinkProbe.logSummary(31_000)
+
+        ClusterSinkProbe.resetAuxiliaryFallback()
+        ClusterSinkProbe.onPhoneConnected(null)
+    }
 }

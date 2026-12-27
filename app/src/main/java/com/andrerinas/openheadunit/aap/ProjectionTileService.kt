@@ -59,21 +59,20 @@ class ProjectionTileService : Service() {
                     val surface = if (data.readInt() != 0) Surface.CREATOR.createFromParcel(data) else null
                     val client = data.readStrongBinder()
                     val size = if (data.dataAvail() >= 8) data.readInt() to data.readInt() else 0 to 0
-                    attachedSize = size
-                    rememberSize(size.first, size.second)
                     if (surface == null || !surface.isValid) {
                         reply?.writeInt(0)
                         reply?.writeInt(currentReason())
                         return true
                     }
-                    attach(surface, client, Binder.getCallingUid())
-                    reply?.writeInt(if (showing) 1 else 0)
-                    reply?.writeInt(if (showing) REASON_NONE else currentReason().also { sentReason = it })
+                    val (shownNow, replyReason) = attach(surface, client, Binder.getCallingUid(), size.first, size.second)
+                    reply?.writeInt(if (shownNow) 1 else 0)
+                    reply?.writeInt(replyReason)
                 }
                 TX_DETACH -> {
                     // An app that lost the tile to another one and goes away must not cut its map.
-                    if (ProjectionTilePolicy.mayDetach(Binder.getCallingUid(), holderUid)) detach("detached by the app")
-                    else AppLog.i("ProjectionTile: detach ignored, another app holds the tile (#107)")
+                    if (!detach("detached by the app", callerUid = Binder.getCallingUid())) {
+                        AppLog.i("ProjectionTile: detach ignored, another app holds the tile (#107)")
+                    }
                     reply?.writeInt(0)
                 }
             }
@@ -113,8 +112,12 @@ class ProjectionTileService : Service() {
         /** The map was declared for the tile and the phone sent no picture in [ProjectionTilePolicy.MAP_WAIT_MS]. */
         const val REASON_NO_MAP = 3
 
+        /** Serializes attach/detach/routeTile against ClusterVideo.setTile/clearTileIf (strictly outside [lock]). */
+        private val routeLock = Any()
         private val lock = Any()
         private var client: IBinder? = null
+        /** The surface currently handed by ProjectionTileService to ClusterVideo (so DASH->CLUSTER only clears our own). */
+        private var routedSurface: Surface? = null
         /** The uid of the app holding the tile, the only one that may give it back (#107). */
         @Volatile private var holderUid: Int? = null
         private var deathRecipient: IBinder.DeathRecipient? = null
@@ -139,13 +142,23 @@ class ProjectionTileService : Service() {
 
         /** Nothing shows and the reason changed: the app is told. */
         private fun tellReason() {
-            if (showing || synchronized(lock) { client } == null) return
-            if (currentReason() != sentReason) notify(false, 0, 0)
+            synchronized(lock) {
+                if (showing || client == null) return
+                if (currentReason() != sentReason) notifyLocked(false, 0, 0)
+            }
         }
 
         /** The extra map switched on or off, or sent elsewhere, in MG4Link's settings. */
         private val settingsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == "extra-map" || key == "map-target" || key == Settings.KEY_PHONE_PROFILES) handler.post { routeTile() }
+            if (key == "extra-map" || key == "map-target" || key == Settings.KEY_PHONE_PROFILES) {
+                handler.post {
+                    routeTile()
+                    val s = settings()
+                    if (s != null && mapForTile() && ClusterSinkProbe.canResizeLive(s.tileWidth, s.tileHeight)) {
+                        ClusterSinkProbe.resizeTileLive(s.tileWidth, s.tileHeight)
+                    }
+                }
+            }
         }
 
         private fun decoder() = App.instance?.let { App.provide(it).videoDecoder }
@@ -156,30 +169,80 @@ class ProjectionTileService : Service() {
         private fun mapForTile(): Boolean =
             settings()?.let { it.mapTarget == Settings.MAP_TARGET_DASH && it.extraMapDeclared } == true
 
-        private fun rememberSize(width: Int, height: Int) {
+        /**
+         * Layout wanted for the tile against the currently declared session: when the session was
+         * declared for a tile (multi-config 1080p/720p), compare inside its negotiated codec frame
+         * so a tile <= 1280x720 in a 1080p frame does not look like a mismatch needing reconnect.
+         */
+        private fun wantedLayoutForActiveSession(settings: Settings): ClusterGeometry.Layout {
+            val declared = ClusterSinkProbe.declaredLayout
+            return if (declared != null && ClusterSinkProbe.isDeclaredForTile) {
+                ClusterGeometry.forTileInFrame(settings.tileWidth, settings.tileHeight, declared.resolution)
+            } else {
+                settings.extraMapLayout
+            }
+        }
+
+        private fun persistTileSize(width: Int, height: Int) {
             val settings = settings() ?: return
             if (width <= 0 || height <= 0) return
             if (settings.tileWidth != width || settings.tileHeight != height) {
-                settings.tileWidth = width
-                settings.tileHeight = height
+                settings.setTileSize(width, height)
                 ClusterLog.i("tile of ${width}x$height")
             }
-            // The phone reads the cluster display's size when it connects: a tile of another size
-            // (another layout or place in MG4 Dash) needs a new connection, once it settles.
+        }
+
+        /** Called outside [routeLock] so [routeLock] never nests [ClusterSinkProbe.liveResizeLock]. */
+        private fun scheduleResizeCheck() {
+            val settings = settings() ?: return
+            val (width, height) = synchronized(lock) { attachedSize }
+            if (width <= 0 || height <= 0) return
+            // Resize live inside the negotiated codec frame via 0x8009 UpdateUiConfigRequest with
+            // no reconnection; only fall back to reconnecting when no tile display was declared
+            // for this session (e.g. switched from cluster target to tile mid-session). If a tile
+            // display is already declared and waiting for MEDIA_MESSAGE_START, onChannelStarted
+            // applies the new size via 0x8009 without reconnecting.
+            handler.removeCallbacks(liveResizeForSize)
             handler.removeCallbacks(reconnectForSize)
-            if (ProjectionTilePolicy.needsReconnect(mapForTile(), ClusterSinkProbe.declaredLayout, settings.extraMapLayout)) {
+            if (mapForTile() && ClusterSinkProbe.canResizeLive(width, height)) {
+                handler.postDelayed(liveResizeForSize, ProjectionTilePolicy.LIVE_RESIZE_SETTLE_MS)
+            } else if (!ClusterSinkProbe.isDeclaredForTile &&
+                ProjectionTilePolicy.needsReconnect(mapForTile(), ClusterSinkProbe.declaredLayout, wantedLayoutForActiveSession(settings))
+            ) {
                 handler.postDelayed(reconnectForSize, ProjectionTilePolicy.RECONNECT_SETTLE_MS)
             }
         }
 
         private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        private val liveResizeForSize = Runnable {
+            val app = App.instance ?: return@Runnable
+            val settings = App.provide(app).settings
+            if (!App.provide(app).commManager.isConnected || !mapForTile()) return@Runnable
+            val w = settings.tileWidth
+            val h = settings.tileHeight
+            if (w <= 0 || h <= 0) return@Runnable
+            if (!ClusterSinkProbe.resizeTileLive(w, h) &&
+                !ClusterSinkProbe.isDeclaredForTile &&
+                ProjectionTilePolicy.needsReconnect(mapForTile(), ClusterSinkProbe.declaredLayout, wantedLayoutForActiveSession(settings))
+            ) {
+                handler.postDelayed(reconnectForSize, ProjectionTilePolicy.RECONNECT_SETTLE_MS)
+            }
+        }
         private val reconnectForSize = object : Runnable {
             override fun run() {
                 val app = App.instance ?: return
                 val settings = App.provide(app).settings
                 // Not connected: the next connection declares the new size by itself.
                 if (!App.provide(app).commManager.isConnected) return
-                if (!ProjectionTilePolicy.needsReconnect(mapForTile(), ClusterSinkProbe.declaredLayout, settings.extraMapLayout)) return
+                // Tile display already declared for this session: never force a reconnect —
+                // resize live via 0x8009 now if started, or wait for onChannelStarted catch-up.
+                if (ClusterSinkProbe.isDeclaredForTile) {
+                    if (mapForTile() && ClusterSinkProbe.canResizeLive(settings.tileWidth, settings.tileHeight)) {
+                        ClusterSinkProbe.resizeTileLive(settings.tileWidth, settings.tileHeight)
+                    }
+                    return
+                }
+                if (!ProjectionTilePolicy.needsReconnect(mapForTile(), ClusterSinkProbe.declaredLayout, wantedLayoutForActiveSession(settings))) return
                 val now = SystemClock.elapsedRealtime()
                 val wait = ProjectionTilePolicy.reconnectDelay(now, sizeReconnects)
                 if (wait > 0) {
@@ -199,8 +262,12 @@ class ProjectionTileService : Service() {
 
         /** The reconnection for a new size did not bring the map back in time: say so. */
         private val endHold = Runnable {
-            holdUntilMs = 0L
-            if (showing && !ClusterVideo.active) notify(false, 0, 0)
+            synchronized(lock) {
+                holdUntilMs = 0L
+                if (showing && (source != ProjectionTilePolicy.Source.MAP || !ClusterVideo.active)) {
+                    notifyLocked(false, 0, 0)
+                }
+            }
         }
 
         private val routeAgain = Runnable { routeTile() }
@@ -210,25 +277,44 @@ class ProjectionTileService : Service() {
          * Gives the tile the cluster map, or nothing, and tells the app why when nothing shows. True
          * when the map's last picture goes on the tile right away.
          */
-        private fun routeTile(): Boolean {
-            val tile = synchronized(lock) { surface }
+        private fun routeTile(): Boolean = synchronized(routeLock) { routeTileLocked() }
+
+        /** Must be called while holding [routeLock]. */
+        private fun routeTileLocked(notifyReason: Boolean = true): Boolean {
             val decoder = decoder()
-            val mapTarget = settings()?.mapTarget == Settings.MAP_TARGET_DASH
-            val wanted = if (tile == null) ProjectionTilePolicy.Source.NONE else ProjectionTilePolicy.source(
-                mapForTile(), ClusterVideo.active, ClusterVideo.ranThisSession,
-                ClusterSinkProbe.declaredAgoMs(SystemClock.elapsedRealtime()))
-            if (wanted != source) AppLog.i("ProjectionTile: the tile shows ${wanted.name.lowercase()}")
-            source = wanted
+            val forTile = mapForTile()
+            var prevRouted: Surface? = null
+            var wasShowing = false
+            val (tile, wanted) = synchronized(lock) {
+                val t = surface
+                wasShowing = showing
+                prevRouted = routedSurface
+                val w = if (t == null) ProjectionTilePolicy.Source.NONE else ProjectionTilePolicy.source(
+                    forTile, ClusterVideo.active, ClusterVideo.ranThisSession,
+                    ClusterSinkProbe.declaredAgoMs(SystemClock.elapsedRealtime()))
+                if (w != source) AppLog.i("ProjectionTile: the tile shows ${w.name.lowercase()}")
+                source = w
+                routedSurface = if (w == ProjectionTilePolicy.Source.MAP) t else null
+                t to w
+            }
             // The main picture never goes on the tile any more.
             decoder?.setTile(null)
             val drawn = when (wanted) {
                 ProjectionTilePolicy.Source.MAP -> ClusterVideo.setTile(tile)
                 ProjectionTilePolicy.Source.NONE -> {
-                    if (mapTarget) ClusterVideo.setTile(null)
+                    val toClear = prevRouted
+                    if (toClear != null) ClusterVideo.clearTileIf(toClear)
+                    if (!forTile) {
+                        holdUntilMs = 0L
+                        handler.removeCallbacks(endHold)
+                    }
+                    if (wasShowing && !ProjectionTilePolicy.holdShowing(SystemClock.elapsedRealtime(), holdUntilMs)) {
+                        notify(false, 0, 0)
+                    }
                     false
                 }
             }
-            tellReason()
+            if (notifyReason && !drawn) tellReason()
             return drawn
         }
 
@@ -237,7 +323,7 @@ class ProjectionTileService : Service() {
                 ?.registerOnSharedPreferenceChangeListener(settingsListener)
             // The session ended: a reason tied to it goes.
             ClusterSinkProbe.onEnded = { handler.post { routeTile() } }
-            ClusterVideo.listener = { on -> if (on) onMapShowing() else onMapStopped() }
+            ClusterVideo.listener = { on, shownSurface -> if (on) onMapShowing(shownSurface) else onMapStopped() }
             ClusterVideo.onRunning = { routeTile() }
             // A new session: the map is coming, the tile waits for it; if none came in time, the app
             // is told the phone sends none.
@@ -246,60 +332,125 @@ class ProjectionTileService : Service() {
                 handler.removeCallbacks(routeAgain)
                 handler.postDelayed(routeAgain, ProjectionTilePolicy.MAP_WAIT_MS + 200)
             }
+            ClusterSinkProbe.onChannelStarted = {
+                handler.post {
+                    if (!ClusterSinkProbe.isDeclaredForTile) return@post
+                    handler.removeCallbacks(liveResizeForSize)
+                    handler.removeCallbacks(reconnectForSize)
+                    val s = settings() ?: return@post
+                    if (mapForTile() && s.tileWidth > 0 && s.tileHeight > 0) {
+                        ClusterSinkProbe.resizeTileLive(s.tileWidth, s.tileHeight)
+                    }
+                }
+            }
+            ClusterSinkProbe.onLiveResized = { layout ->
+                handler.post {
+                    synchronized(lock) {
+                        if (ClusterSinkProbe.declaredLayout != layout) return@synchronized
+                        val (w, h) = ClusterVideo.picture ?: (layout.contentWidth to layout.contentHeight)
+                        notifyLocked(true, w, h, requireShowingMap = true)
+                    }
+                }
+            }
         }
 
-        private fun onMapShowing() {
-            if (source != ProjectionTilePolicy.Source.MAP) return
+        private fun onMapShowing(shownSurface: Surface?) {
+            if (shownSurface == null) return
+            val sent = synchronized(lock) {
+                val (w, h) = ClusterVideo.picture ?: (0 to 0)
+                if (notifyLocked(true, w, h, requireActiveMap = true, expectedSurface = shownSurface)) w to h else null
+            } ?: return
+            val (width, height) = sent
             holdUntilMs = 0L
             handler.removeCallbacks(endHold)
-            val (width, height) = ClusterVideo.picture ?: (0 to 0)
             val (tileWidth, tileHeight) = attachedSize
             ClusterLog.i("tile ${tileWidth}x$tileHeight shows the map at ${width}x$height" +
                 if (tileWidth == width && tileHeight == height) ", exact" else ", fitted until the phone reconnects")
-            notify(true, width, height)
         }
 
         /** The map left the tile: the stream stopped, or the tile was taken back. */
         private fun onMapStopped() {
-            if (source != ProjectionTilePolicy.Source.MAP) return
-            val held = ProjectionTilePolicy.holdShowing(SystemClock.elapsedRealtime(), holdUntilMs)
-            if (!held) notify(false, 0, 0)
-            routeTile()
+            synchronized(routeLock) {
+                val currentRouted = synchronized(lock) {
+                    if (source != ProjectionTilePolicy.Source.MAP) return
+                    routedSurface
+                }
+                // Stale stop callback from an evicted surface/session while the current tile is live.
+                if (ClusterVideo.active && ClusterVideo.isTile(currentRouted)) return
+                routeTileLocked()
+            }
         }
 
-        private fun attach(surface: Surface, newClient: IBinder?, uid: Int) {
-            val decoder = decoder() ?: return
-            synchronized(lock) {
-                unlink()
-                client = newClient
-                holderUid = uid
-                deathRecipient = newClient?.let { binder ->
-                    IBinder.DeathRecipient { detach("the app holding the tile died") }.also {
-                        runCatching { binder.linkToDeath(it, 0) }
+        private fun attach(surface: Surface, newClient: IBinder?, uid: Int, width: Int, height: Int): Pair<Boolean, Int> {
+            val result = synchronized(routeLock) {
+                val decoder = decoder() ?: return@synchronized (false to currentReason())
+                synchronized(lock) {
+                    unlink()
+                    client = newClient
+                    holderUid = uid
+                    deathRecipient = newClient?.let { binder ->
+                        IBinder.DeathRecipient { detach("the app holding the tile died", expectedClient = binder) }.also {
+                            runCatching { binder.linkToDeath(it, 0) }
+                        }
+                    }
+                    this.surface = surface
+                    attachedSize = width to height
+                    showing = false
+                }
+                persistTileSize(width, height)
+                decoder.tileListener = null
+                AppLog.i("ProjectionTile: surface lent by another app (#82)")
+                // The map's last picture is drawn on the new surface at once: the reply says so, and
+                // the app's placeholder never shows between a detach and an attach.
+                val drawn = routeTileLocked(notifyReason = false)
+                synchronized(lock) {
+                    if ((showing || (drawn && ClusterVideo.active)) && this.surface === surface && client === newClient) {
+                        showing = true
+                        sentReason = REASON_NONE
+                        true to REASON_NONE
+                    } else {
+                        if (source == ProjectionTilePolicy.Source.MAP && !ClusterVideo.active) {
+                            source = ProjectionTilePolicy.Source.NONE
+                            routedSurface = null
+                        }
+                        val reason = currentReason()
+                        sentReason = reason
+                        false to reason
                     }
                 }
             }
-            // Nothing is drawn on a surface just lent.
-            showing = false
-            decoder.tileListener = null
-            AppLog.i("ProjectionTile: surface lent by another app (#82)")
-            synchronized(lock) { this.surface = surface }
-            // The map's last picture is drawn on the new surface at once: the reply says so, and
-            // the app's placeholder never shows between a detach and an attach.
-            if (routeTile()) showing = true
+            handler.post { scheduleResizeCheck() }
+            return result
         }
 
-        private fun detach(why: String) {
-            val decoder = decoder()
-            synchronized(lock) { unlink(); client = null; surface = null; holderUid = null }
-            source = ProjectionTilePolicy.Source.NONE
-            holdUntilMs = 0L
-            handler.removeCallbacks(endHold)
-            if (settings()?.mapTarget == Settings.MAP_TARGET_DASH) ClusterVideo.setTile(null)
-            decoder?.setTile(null)
-            showing = false
-            AppLog.i("ProjectionTile: surface taken back ($why) (#82)")
-        }
+        private fun detach(why: String, callerUid: Int? = null, expectedClient: IBinder? = null): Boolean =
+            synchronized(routeLock) {
+                val decoder = decoder()
+                var allowed = false
+                var oldSurface: Surface? = null
+                var oldRouted: Surface? = null
+                synchronized(lock) {
+                    if (callerUid != null && !ProjectionTilePolicy.mayDetach(callerUid, holderUid)) return@synchronized
+                    if (expectedClient != null && client !== expectedClient) return@synchronized
+                    allowed = true
+                    oldSurface = surface
+                    oldRouted = routedSurface
+                    unlink()
+                    client = null
+                    surface = null
+                    routedSurface = null
+                    holderUid = null
+                    source = ProjectionTilePolicy.Source.NONE
+                    showing = false
+                }
+                if (!allowed) return@synchronized false
+                holdUntilMs = 0L
+                handler.removeCallbacks(endHold)
+                ClusterVideo.clearTileIf(oldRouted ?: oldSurface)
+                decoder?.setTile(null)
+                AppLog.i("ProjectionTile: surface taken back ($why) (#82)")
+                true
+            }
 
         private fun unlink() {
             val c = client ?: return
@@ -307,9 +458,43 @@ class ProjectionTileService : Service() {
             deathRecipient = null
         }
 
-        private fun notify(on: Boolean, width: Int, height: Int) {
+        private fun notify(
+            on: Boolean,
+            width: Int,
+            height: Int,
+            requireActiveMap: Boolean = false,
+            requireShowingMap: Boolean = false,
+            expectedSurface: Surface? = null,
+        ): Boolean = synchronized(lock) {
+            notifyLocked(on, width, height, requireActiveMap, requireShowingMap, expectedSurface)
+        }
+
+        /** Must be called while holding [lock]. */
+        private fun notifyLocked(
+            on: Boolean,
+            width: Int,
+            height: Int,
+            requireActiveMap: Boolean = false,
+            requireShowingMap: Boolean = false,
+            expectedSurface: Surface? = null,
+        ): Boolean {
+            val activeClient = client
+            if (activeClient == null) {
+                showing = false
+                return false
+            }
+            if (expectedSurface != null && surface !== expectedSurface) {
+                return false
+            }
+            if ((requireActiveMap || requireShowingMap) &&
+                (surface == null || source != ProjectionTilePolicy.Source.MAP || !ClusterVideo.active)
+            ) {
+                return false
+            }
+            if (requireShowingMap && !showing) {
+                return false
+            }
             showing = on
-            val c = synchronized(lock) { client } ?: return
             val data = Parcel.obtain()
             try {
                 data.writeInterfaceToken(CB_DESCRIPTOR)
@@ -319,9 +504,11 @@ class ProjectionTileService : Service() {
                 val reason = if (on) REASON_NONE else currentReason()
                 data.writeInt(reason)
                 if (!on) sentReason = reason
-                c.transact(CB_STATE, data, null, IBinder.FLAG_ONEWAY)
+                activeClient.transact(CB_STATE, data, null, IBinder.FLAG_ONEWAY)
+                return true
             } catch (e: Exception) {
                 AppLog.w("ProjectionTile: could not tell the app: ${e.message}")
+                return false
             } finally {
                 data.recycle()
             }
@@ -335,6 +522,8 @@ internal object ProjectionTilePolicy {
 
     /** A session that declared the cluster display gets this long to start its stream. */
     const val MAP_WAIT_MS = 8_000L
+    /** A new tile size settles briefly before a live 0x8009 resize (no reconnection). */
+    const val LIVE_RESIZE_SETTLE_MS = 200L
     /** A new tile size must hold this long before the phone is made to connect again. */
     const val RECONNECT_SETTLE_MS = 2_000L
     /** At most one reconnection for a size in this time: each one cuts the sound for a moment. */

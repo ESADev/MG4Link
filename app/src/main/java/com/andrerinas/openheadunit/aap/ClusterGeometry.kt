@@ -57,15 +57,39 @@ object ClusterGeometry {
     fun forTile(tileWidth: Int, tileHeight: Int): Layout {
         if (tileWidth <= 0 || tileHeight <= 0) return DEFAULT
         val frame = FRAMES.firstOrNull { tileWidth <= it.width && tileHeight <= it.height }
-        if (frame != null) {
-            return Layout(frame.resolution, frame.width, frame.height, frame.width - tileWidth, frame.height - tileHeight)
+            ?: FRAMES.last()
+        return forTileInFrame(tileWidth, tileHeight, frame.resolution)
+    }
+
+    /**
+     * Margins for [tileWidth] x [tileHeight] inside a specific landscape codec frame
+     * ([RES_800x480], [RES_1280x720], or [RES_1920x1080]). If the tile fits inside the frame, the
+     * phone draws its exact pixels; if larger, it keeps the tile's aspect ratio as large as fits.
+     */
+    fun forTileInFrame(tileWidth: Int, tileHeight: Int, frameResolution: Int): Layout {
+        val frame = FRAMES.firstOrNull { it.resolution == frameResolution } ?: FRAMES.last()
+        if (tileWidth <= 0 || tileHeight <= 0) {
+            return Layout(frame.resolution, frame.width, frame.height, 0, 0)
         }
-        val largest = FRAMES.last()
-        val w = largest.width
-        val h = largest.height
+        val w = frame.width
+        val h = frame.height
+        if (tileWidth <= w && tileHeight <= h) {
+            return Layout(frame.resolution, w, h, w - tileWidth, h - tileHeight)
+        }
         val wide = tileWidth.toLong() * h >= tileHeight.toLong() * w
         val contentWidth = if (wide) w else Math.round(h.toDouble() * tileWidth / tileHeight).toInt()
         val contentHeight = if (wide) Math.round(w.toDouble() * tileHeight / tileWidth).toInt() else h
-        return Layout(largest.resolution, w, h, w - contentWidth.coerceIn(1, w), h - contentHeight.coerceIn(1, h))
+        return Layout(frame.resolution, w, h, w - contentWidth.coerceIn(1, w), h - contentHeight.coerceIn(1, h))
     }
+
+    /**
+     * Video configurations advertised for a launcher tile: 1920x1080 first so any widget size
+     * (from small cards up to full-width panorama banners) can hot-resize via 0x8009 without
+     * reconnecting, followed by a 1280x720 fallback for 2.4 GHz Wi-Fi links where Android Auto
+     * blocks 1080p.
+     */
+    fun tileConfigs(tileWidth: Int, tileHeight: Int): List<Layout> = listOf(
+        forTileInFrame(tileWidth, tileHeight, RES_1920x1080),
+        forTileInFrame(tileWidth, tileHeight, RES_1280x720),
+    )
 }

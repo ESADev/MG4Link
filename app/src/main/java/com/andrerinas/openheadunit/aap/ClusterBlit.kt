@@ -34,12 +34,12 @@ import java.util.concurrent.TimeUnit
 internal class ClusterBlit(
     private val codecWidth: Int,
     private val codecHeight: Int,
-    private val cropLeft: Int,
-    private val cropTop: Int,
-    private val cropWidth: Int,
-    private val cropHeight: Int,
+    private var cropLeft: Int,
+    private var cropTop: Int,
+    private var cropWidth: Int,
+    private var cropHeight: Int,
     /** A picture was drawn on a surface for the first time since it was lent. */
-    private val onShown: () -> Unit,
+    private val onShown: (Surface?) -> Unit,
     /** The battery-at-arrival label's text, read every second; null for none (#86). */
     private val label: () -> com.andrerinas.openheadunit.hud.ArrivalBattery.Label? = { null },
     /** How much larger than its design the label is drawn (see ArrivalBattery.scale). */
@@ -57,6 +57,7 @@ internal class ClusterBlit(
     /** Keeps the context current while no tile is lent. */
     private var offscreen: EGLSurface = EGL14.EGL_NO_SURFACE
     private var window: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var attachedSurface: Surface? = null
     private var program = 0
     private var positionLocation = 0
     private var coordLocation = 0
@@ -68,7 +69,7 @@ internal class ClusterBlit(
     private var texture: SurfaceTexture? = null
     private val matrix = FloatArray(16)
     private val quadVertices = floats(QUAD)
-    private val pictureCoords = floats(ClusterCrop.texCoords(codecWidth, codecHeight, cropLeft, cropTop, cropWidth, cropHeight))
+    private var pictureCoords = floats(ClusterCrop.texCoords(codecWidth, codecHeight, cropLeft, cropTop, cropWidth, cropHeight))
     private val frameCoords = floats(FULL)
     private val surfaceSize = IntArray(2)
     private var labelProgram = 0
@@ -107,7 +108,7 @@ internal class ClusterBlit(
             }
             ready.countDown()
         }
-        ready.await(2, TimeUnit.SECONDS)
+        awaitUninterruptibly(ready, 2_000L)
         return input
     }
 
@@ -248,6 +249,31 @@ internal class ClusterBlit(
     }
 
     /**
+     * Updates the cropped picture rect inside the fixed codec frame without restarting EGL or
+     * MediaCodec (used after a live 0x8009 UpdateUiConfigRequest resize).
+     */
+    fun updateCrop(left: Int, top: Int, width: Int, height: Int) {
+        if (released) return
+        handler.post {
+            if (released) return@post
+            val safeLeft = left.coerceIn(0, (codecWidth - 1).coerceAtLeast(0))
+            val safeTop = top.coerceIn(0, (codecHeight - 1).coerceAtLeast(0))
+            val safeWidth = width.coerceIn(1, (codecWidth - safeLeft).coerceAtLeast(1))
+            val safeHeight = height.coerceIn(1, (codecHeight - safeTop).coerceAtLeast(1))
+            if (safeLeft == cropLeft && safeTop == cropTop && safeWidth == cropWidth && safeHeight == cropHeight) {
+                return@post
+            }
+            cropLeft = safeLeft
+            cropTop = safeTop
+            cropWidth = safeWidth
+            cropHeight = safeHeight
+            pictureCoords = floats(ClusterCrop.texCoords(codecWidth, codecHeight, cropLeft, cropTop, cropWidth, cropHeight))
+            scaled = null
+            if (window != EGL14.EGL_NO_SURFACE && hasFrame) draw()
+        }
+    }
+
+    /**
      * The surface to draw on from now. Returns at once; the frame already decoded, if any, is drawn
      * on it right after. True when there is such a frame.
      */
@@ -262,7 +288,26 @@ internal class ClusterBlit(
         if (released) return
         val done = CountDownLatch(1)
         handler.post { detachWindow(); done.countDown() }
-        done.await(DETACH_WAIT_MS, TimeUnit.MILLISECONDS)
+        awaitUninterruptibly(done, DETACH_WAIT_MS)
+    }
+
+    private fun awaitUninterruptibly(latch: CountDownLatch, timeoutMs: Long) {
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        var interrupted = false
+        try {
+            while (true) {
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) return
+                try {
+                    latch.await(remainingNs, TimeUnit.NANOSECONDS)
+                    return
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
+        }
     }
 
     private fun attachWindow(surface: Surface) {
@@ -281,6 +326,7 @@ internal class ClusterBlit(
             return
         }
         window = created
+        attachedSurface = surface
         shownOnWindow = false
         scaled = null
         if (!EGL14.eglMakeCurrent(display, window, window, context)) {
@@ -295,6 +341,7 @@ internal class ClusterBlit(
 
     private fun detachWindow() {
         handler.removeCallbacks(labelTick)
+        attachedSurface = null
         if (window == EGL14.EGL_NO_SURFACE) return
         EGL14.eglMakeCurrent(display, offscreen, offscreen, context)
         EGL14.eglDestroySurface(display, window)
@@ -344,7 +391,7 @@ internal class ClusterBlit(
             }
             if (!shownOnWindow) {
                 shownOnWindow = true
-                onShown()
+                onShown(attachedSurface)
             }
         } catch (e: Exception) {
             AppLog.w("ClusterBlit: draw failed (${e.message})")
@@ -433,11 +480,12 @@ internal class ClusterBlit(
         released = true
         val done = CountDownLatch(1)
         handler.post { tearDown(); done.countDown() }
-        done.await(1, TimeUnit.SECONDS)
+        awaitUninterruptibly(done, 1_000L)
         thread.quitSafely()
     }
 
     private fun tearDown() {
+        attachedSurface = null
         runCatching { input?.release() }
         runCatching { texture?.release() }
         input = null

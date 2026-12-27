@@ -101,6 +101,25 @@ class ClusterGeometryTest {
         assertEquals(1280 to 720, ClusterGeometry.DEFAULT.contentWidth to ClusterGeometry.DEFAULT.contentHeight)
     }
 
+    @Test fun `tileConfigs advertises 1080p primary and 720p fallback for hot-resizing`() {
+        val configs = ClusterGeometry.tileConfigs(1784, 410)
+        assertEquals(2, configs.size)
+        assertEquals(ClusterGeometry.RES_1920x1080, configs[0].resolution)
+        assertEquals(1784 to 410, configs[0].contentWidth to configs[0].contentHeight)
+        assertEquals(68 to 335, configs[0].left to configs[0].top)
+        // 720p fallback scales wide panorama uniformly to fit inside 1280x720.
+        assertEquals(ClusterGeometry.RES_1280x720, configs[1].resolution)
+        assertEquals(1280, configs[1].contentWidth)
+        assertEquals(294, configs[1].contentHeight)
+
+        // Small widget gets exact pixel dimensions in BOTH 1080p and 720p configs.
+        val small = ClusterGeometry.tileConfigs(595, 411)
+        assertEquals(595 to 411, small[0].contentWidth to small[0].contentHeight)
+        assertEquals(ClusterGeometry.RES_1920x1080, small[0].resolution)
+        assertEquals(595 to 411, small[1].contentWidth to small[1].contentHeight)
+        assertEquals(ClusterGeometry.RES_1280x720, small[1].resolution)
+    }
+
     @Test fun `a surface of the picture's size gets it pixel for pixel`() {
         for ((w, h) in tiles) {
             val target = ClusterCrop.viewport(w, h, w, h)

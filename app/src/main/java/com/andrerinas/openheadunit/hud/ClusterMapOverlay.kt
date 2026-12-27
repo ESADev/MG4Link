@@ -131,10 +131,18 @@ internal class ClusterMapOverlay(context: Context, private val enabled: () -> Bo
             surfaceView.holder.setFormat(PixelFormat.TRANSLUCENT)
             surfaceView.setZOrderOnTop(true)
             surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) { ClusterVideo.setTile(holder.surface) }
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    if (!enabled()) return
+                    attachedSurface = holder.surface
+                    ClusterVideo.setTile(holder.surface)
+                }
                 override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
                 // Synchronous: nothing renders on the surface once this returns.
-                override fun surfaceDestroyed(holder: SurfaceHolder) { ClusterVideo.setTile(null) }
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    val s = attachedSurface ?: holder.surface
+                    attachedSurface = null
+                    ClusterVideo.clearTileIf(s)
+                }
             })
             val params = WindowManager.LayoutParams(bounds[2], bounds[2],
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -154,12 +162,16 @@ internal class ClusterMapOverlay(context: Context, private val enabled: () -> Bo
         }
     }
 
+    private var attachedSurface: android.view.Surface? = null
+
     private fun hide() {
         val v = view ?: return
+        val s = attachedSurface ?: v.holder.surface
+        attachedSurface = null
         runCatching { windows?.removeViewImmediate(v) }
         view = null
         windows = null
-        ClusterVideo.setTile(null)
+        ClusterVideo.clearTileIf(s)
         AppLog.i("ClusterMap: map hidden on the cluster")
     }
 

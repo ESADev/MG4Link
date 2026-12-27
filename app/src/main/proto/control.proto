@@ -122,6 +122,7 @@ message Service
         optional bool available_while_in_call = 5;
         optional uint32 display_id = 6;
         optional uint32 display_type = 7;
+        optional uint32 initial_content_type = 8;
     }
 
     message InputSourceService

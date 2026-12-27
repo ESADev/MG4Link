@@ -335,10 +335,21 @@ class ServiceDiscoveryResponse private constructor(proto: Control.ServiceDiscove
             }.build()
             services.add(navigationStatus)
             // Last, as aa-proxy-rs appends the displays it adds (#77).
+            val forTile = settings.mapTarget == com.andrerinas.openheadunit.utils.Settings.MAP_TARGET_DASH
+            val clusterConfigs = if (forTile) {
+                com.andrerinas.openheadunit.aap.ClusterGeometry.tileConfigs(settings.tileWidth, settings.tileHeight)
+            } else {
+                listOf(settings.extraMapLayout)
+            }
             com.andrerinas.openheadunit.aap.ClusterSinkProbe.declare(
-                services, settings.clusterSinkProbe || settings.extraMapDeclared, android.os.SystemClock.elapsedRealtime(),
-                settings.extraMapLayout,
-                density = com.andrerinas.openheadunit.aap.ClusterSinkProbe.density(settings.extraMapDpi))
+                services,
+                settings.clusterSinkProbe || settings.extraMapDeclared,
+                android.os.SystemClock.elapsedRealtime(),
+                layout = clusterConfigs.first(),
+                density = com.andrerinas.openheadunit.aap.ClusterSinkProbe.density(settings.extraMapDpi),
+                forTile = forTile,
+                configs = clusterConfigs,
+            )
             // Car intents (destination from the car), only for a test on the car.
             com.andrerinas.openheadunit.aap.CarIntentProbe.declare(
                 services, com.andrerinas.openheadunit.aap.CarIntentProbe.enabled(context))

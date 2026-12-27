@@ -47,6 +47,7 @@ object ClusterVideo {
     @Volatile private var feedThread: Thread? = null
     @Volatile private var feedRunning = false
     @Volatile private var stoppingCount = 0
+    @Volatile private var sessionActive = false
     @Volatile private var feedGeneration = 0
 
     private var codec: MediaCodec? = null
@@ -78,8 +79,8 @@ object ClusterVideo {
     /** Told when the stream starts running (outside the lock), so the tile moves to it. */
     @Volatile var onRunning: (() -> Unit)? = null
 
-    /** Told when the cluster picture starts or stops showing on the tile. */
-    @Volatile var listener: ((showing: Boolean) -> Unit)? = null
+    /** Told when the cluster picture starts (with the drawn surface) or stops showing on the tile. */
+    @Volatile var listener: ((showing: Boolean, shownSurface: Surface?) -> Unit)? = null
 
     /** The stream is running this session: the tile should show it rather than the main screen. */
     val active: Boolean get() = running
@@ -94,24 +95,29 @@ object ClusterVideo {
      * after the session's end, and it would go on copying the old size's area out of the new frames
      * (a 587x411 area of 800x480 taken from a 1280x720 frame, seen on 2026-11-29).
      */
-    fun declared(layout: ClusterGeometry.Layout) = synchronized(lock) {
-        stopLocked()
-        synchronized(feedLock) {
-            feedGeneration++
-            feedQueue.clear()
+    fun declared(layout: ClusterGeometry.Layout) {
+        val stopped = synchronized(lock) {
+            val wasRunning = stopLocked()
+            synchronized(feedLock) {
+                sessionActive = true
+                feedGeneration++
+                feedQueue.clear()
+            }
+            ranThisSession = false
+            failures = 0
+            retryAfterMs = 0L
+            useSoftware = false
+            codecConfig = null
+            decodedAnyFrame = false
+            resumeRequestedAtMs = 0L
+            initialConfigQueued = false
+            decodeGate.reset()
+            width = layout.codecWidth
+            height = layout.codecHeight
+            this.layout = layout
+            wasRunning
         }
-        ranThisSession = false
-        failures = 0
-        retryAfterMs = 0L
-        useSoftware = false
-        codecConfig = null
-        decodedAnyFrame = false
-        resumeRequestedAtMs = 0L
-        initialConfigQueued = false
-        decodeGate.reset()
-        width = layout.codecWidth
-        height = layout.codecHeight
-        this.layout = layout
+        if (stopped) listener?.invoke(false, null)
     }
 
     /** The layout the running copy was made for: what is really drawn. */
@@ -121,28 +127,106 @@ object ClusterVideo {
     val picture: Pair<Int, Int>? get() = (copyLayout ?: layout)?.let { it.contentWidth to it.contentHeight }
 
     /**
+     * Called when the phone picks a configuration index in MEDIA_MESSAGE_START (e.g. 1280x720
+     * fallback on 2.4 GHz Wi-Fi when 1920x1080 was index 0). Updates the decoder dimensions before
+     * decoding begins, or updates the crop if the codec frame size matches.
+     */
+    fun onConfigurationSelected(selectedLayout: ClusterGeometry.Layout) {
+        val stopped = synchronized(lock) {
+            if (!sessionActive) return@synchronized false
+            if (width == selectedLayout.codecWidth && height == selectedLayout.codecHeight) {
+                layout = selectedLayout
+                if (blit != null) {
+                    copyLayout = selectedLayout
+                    blit?.updateCrop(selectedLayout.left, selectedLayout.top, selectedLayout.contentWidth, selectedLayout.contentHeight)
+                }
+                false
+            } else {
+                val wasRunning = stopLocked()
+                synchronized(reassemblyLock) {
+                    assembler.reset()
+                    frame = null
+                    assemblingConfig = false
+                }
+                synchronized(feedLock) {
+                    feedGeneration++
+                    feedQueue.clear()
+                }
+                codecConfig = null
+                decodedAnyFrame = false
+                initialConfigQueued = false
+                failures = 0
+                retryAfterMs = 0L
+                useSoftware = false
+                decodeGate.reset()
+                width = selectedLayout.codecWidth
+                height = selectedLayout.codecHeight
+                layout = selectedLayout
+                copyLayout = null
+                wasRunning
+            }
+        }
+        if (stopped) listener?.invoke(false, null)
+    }
+
+    /** Live crop update after 0x8009 UpdateUiConfigRequest on the cluster/auxiliary channel. */
+    fun updateLayout(newLayout: ClusterGeometry.Layout) = synchronized(lock) {
+        if (width != newLayout.codecWidth || height != newLayout.codecHeight) return@synchronized
+        layout = newLayout
+        copyLayout = newLayout
+        blit?.updateCrop(newLayout.left, newLayout.top, newLayout.contentWidth, newLayout.contentHeight)
+    }
+
+    /**
      * Lends the tile's surface, or takes it back with null. Returns at once, without waiting for
      * the phone: true when a picture is already decoded and goes on the surface right away. Taking
      * it back is synchronous: once this returns, nothing draws on the old surface.
      */
-    fun setTile(surface: Surface?): Boolean = synchronized(tileLock) {
-        if (surface === tile) return@synchronized surface != null && blit?.hasFrame == true
-        val had = tile != null
-        tile = surface
-        if (surface != null) {
-            if (!had) resumeRequestedAtMs = android.os.SystemClock.elapsedRealtime()
-        } else {
+    fun setTile(surface: Surface?): Boolean {
+        var notifyStopped = false
+        val drawn = synchronized(tileLock) {
+            if (surface === tile) return@synchronized surface != null && blit?.hasFrame == true
+            val had = tile != null
+            tile = surface
+            if (surface != null) {
+                if (!had) resumeRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+            } else {
+                resumeRequestedAtMs = 0L
+            }
+            tileVisible = surface != null
+            val copy = blit
+            if (surface == null) {
+                copy?.clearOutput()
+                notifyStopped = had
+                false
+            } else {
+                // Synchronously detach the previous surface before posting the new one so any
+                // concurrent TX_DETACH of the evicted surface sees rendering already stopped.
+                if (had) copy?.clearOutput()
+                copy?.setOutput(surface) == true
+            }
+        }
+        if (notifyStopped) listener?.invoke(false, null)
+        return drawn
+    }
+
+    /** True when [surface] is currently the surface owned by ClusterVideo. */
+    fun isTile(surface: Surface?): Boolean =
+        surface != null && synchronized(tileLock) { tile === surface }
+
+    /** Detaches [expected] only if it is still the active tile surface, leaving any other owner untouched. */
+    fun clearTileIf(expected: Surface?) {
+        if (expected == null) return
+        var notifyStopped = false
+        synchronized(tileLock) {
+            if (tile !== expected) return
+            tile = null
             resumeRequestedAtMs = 0L
+            tileVisible = false
+            blit?.clearOutput()
+            notifyStopped = true
         }
-        tileVisible = surface != null
-        val copy = blit
-        if (surface == null) {
-            copy?.clearOutput()
-            if (had) listener?.invoke(false)
-            false
-        } else {
-            copy?.setOutput(surface) == true
-        }
+        if (notifyStopped) listener?.invoke(false, null)
     }
 
     private fun frameBuf(): ByteBuffer =
@@ -226,7 +310,7 @@ object ClusterVideo {
     private fun enqueueFrame(copy: ByteArray, config: Boolean) {
         if (copy.isEmpty()) return
         synchronized(feedLock) {
-            if (stoppingCount > 0) return
+            if (!sessionActive || stoppingCount > 0) return
             ensureFeedThreadLocked()
             val item = PendingClusterFrame(copy, config, feedGeneration)
             if (feedQueue.size >= FEED_QUEUE_CAPACITY) {
@@ -274,74 +358,78 @@ object ClusterVideo {
         spawned.start()
     }
 
-    private fun decode(buf: ByteArray, offset: Int, length: Int, config: Boolean, generation: Int) = synchronized(lock) {
-        if (length <= 0 || generation != feedGeneration || stoppingCount > 0) return@synchronized
-        val visible = tileVisible
-        val hasInitialPicture = (blit?.hasFrame == true) || (blit == null && decodedAnyFrame)
-        if (config) {
-            codecConfig = buf.copyOfRange(offset, offset + length)
-            if (!decodeGate.onConfigReceived(visible, hasInitialPicture)) return@synchronized
-            val existing = codec
-            val current = existing ?: start() ?: return@synchronized
-            if (existing == null) {
-                if (initialConfigQueued) decodeGate.onConfigQueued()
-                return@synchronized
+    private fun decode(buf: ByteArray, offset: Int, length: Int, config: Boolean, generation: Int) {
+        val stopped = synchronized(lock) {
+            if (length <= 0 || generation != feedGeneration || stoppingCount > 0) return@synchronized false
+            val visible = tileVisible
+            val hasInitialPicture = (blit?.hasFrame == true) || (blit == null && decodedAnyFrame)
+            if (config) {
+                codecConfig = buf.copyOfRange(offset, offset + length)
+                if (!decodeGate.onConfigReceived(visible, hasInitialPicture)) return@synchronized false
+                val existing = codec
+                val current = existing ?: start() ?: return@synchronized false
+                if (existing == null) {
+                    if (initialConfigQueued) decodeGate.onConfigQueued()
+                    return@synchronized false
+                }
+                return@synchronized try {
+                    if (queue(current, buf, offset, length, true)) {
+                        decodeGate.onConfigQueued()
+                    }
+                    false
+                } catch (e: Exception) {
+                    handleDecodeException(e)
+                }
             }
+
+            val nowMs = android.os.SystemClock.elapsedRealtime()
+            val isKeyframe = VideoKeyframeScanner.containsKeyframe(buf, offset, length, isHevc = false)
+            val decision = decodeGate.decideFrame(
+                tileVisible = visible,
+                hasInitialPicture = hasInitialPicture,
+                isKeyframe = isKeyframe,
+                nowMs = nowMs,
+                resumeRequestedAtMs = resumeRequestedAtMs,
+            )
+            if (decision == ClusterDecodeGate.Decision.SKIP) return@synchronized false
+
+            val existing = codec
+            val current = existing ?: start() ?: return@synchronized false
             try {
-                if (queue(current, buf, offset, length, true)) {
+                if (existing == null) {
+                    if (initialConfigQueued) decodeGate.onConfigQueued()
+                } else if (decision == ClusterDecodeGate.Decision.DECODE_WITH_SAVED_CONFIG) {
+                    val cfg = codecConfig
+                    if (cfg != null) {
+                        if (!queue(current, cfg, 0, cfg.size, true)) {
+                            decodeGate.onFrameDropAfterDecision(visible, hasInitialPicture)
+                            return@synchronized false
+                        }
+                    }
                     decodeGate.onConfigQueued()
                 }
+                val ok = queue(current, buf, offset, length, false)
+                if (ok) {
+                    decodeGate.onFrameQueued(visible, hasInitialPicture, isKeyframe, nowMs)
+                } else {
+                    decodeGate.onFrameDropAfterDecision(visible, hasInitialPicture)
+                }
+                false
             } catch (e: Exception) {
                 handleDecodeException(e)
             }
-            return@synchronized
         }
-
-        val nowMs = android.os.SystemClock.elapsedRealtime()
-        val isKeyframe = VideoKeyframeScanner.containsKeyframe(buf, offset, length, isHevc = false)
-        val decision = decodeGate.decideFrame(
-            tileVisible = visible,
-            hasInitialPicture = hasInitialPicture,
-            isKeyframe = isKeyframe,
-            nowMs = nowMs,
-            resumeRequestedAtMs = resumeRequestedAtMs,
-        )
-        if (decision == ClusterDecodeGate.Decision.SKIP) return@synchronized
-
-        val existing = codec
-        val current = existing ?: start() ?: return@synchronized
-        try {
-            if (existing == null) {
-                if (initialConfigQueued) decodeGate.onConfigQueued()
-            } else if (decision == ClusterDecodeGate.Decision.DECODE_WITH_SAVED_CONFIG) {
-                val cfg = codecConfig
-                if (cfg != null) {
-                    if (!queue(current, cfg, 0, cfg.size, true)) {
-                        decodeGate.onFrameDropAfterDecision(visible, hasInitialPicture)
-                        return@synchronized
-                    }
-                }
-                decodeGate.onConfigQueued()
-            }
-            val ok = queue(current, buf, offset, length, false)
-            if (ok) {
-                decodeGate.onFrameQueued(visible, hasInitialPicture, isKeyframe, nowMs)
-            } else {
-                decodeGate.onFrameDropAfterDecision(visible, hasInitialPicture)
-            }
-        } catch (e: Exception) {
-            handleDecodeException(e)
-        }
+        if (stopped) listener?.invoke(false, null)
     }
 
-    private fun handleDecodeException(e: Exception) {
+    private fun handleDecodeException(e: Exception): Boolean {
         val detail = (e as? MediaCodec.CodecException)?.diagnosticInfo ?: e.message
         failures++
         useSoftware = true
         retryAfterMs = android.os.SystemClock.elapsedRealtime() + RETRY_MS
         AppLog.w("ClusterVideo: decode failed (${e.javaClass.simpleName}: $detail), failure $failures, " +
             "next try with the software decoder")
-        stopLocked()
+        return stopLocked()
     }
 
     private fun queue(current: MediaCodec, buf: ByteArray, offset: Int, length: Int, config: Boolean): Boolean {
@@ -358,15 +446,21 @@ object ClusterVideo {
 
     /** Under the lock: a decoder for the declared size, rendering into the copy's texture. */
     private fun start(): MediaCodec? {
+        if (!sessionActive || stoppingCount > 0) return null
         if (width <= 0 || height <= 0) return null
         if (failures >= MAX_FAILURES) return null
         if (android.os.SystemClock.elapsedRealtime() < retryAfterMs) return null
         var created: MediaCodec? = null
         return try {
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+            val surface = output()
+            if (!sessionActive || stoppingCount > 0) {
+                releaseOutput()
+                return null
+            }
             created = if (useSoftware) MediaCodec.createByCodecName(SOFTWARE_AVC)
                 else MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            created.configure(format, output(), null, 0)
+            created.configure(format, surface, null, 0)
             created.start()
             codec = created
             running = true
@@ -384,6 +478,10 @@ object ClusterVideo {
         } catch (e: Exception) {
             runCatching { created?.release() }
             releaseOutput()
+            if (e is InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
             failures++
             retryAfterMs = android.os.SystemClock.elapsedRealtime() + RETRY_MS
             useSoftware = !useSoftware
@@ -415,18 +513,36 @@ object ClusterVideo {
             val onCluster = settings?.mapTarget == com.andrerinas.openheadunit.utils.Settings.MAP_TARGET_CLUSTER
             val mask = mask(l.contentWidth, onCluster, settings?.clusterEdgeFade ?: true)
             val created = ClusterBlit(l.codecWidth, l.codecHeight, l.left, l.top, l.contentWidth, l.contentHeight,
-                onShown = {
-                    ClusterLog.i("picture on the tile: ${l.contentWidth}x${l.contentHeight} from ${l.left},${l.top} " +
-                        "of ${l.codecWidth}x${l.codecHeight}")
-                    listener?.invoke(true)
+                onShown = { shownSurface ->
+                    val cur = layout ?: l
+                    ClusterLog.i("picture on the tile: ${cur.contentWidth}x${cur.contentHeight} from ${cur.left},${cur.top} " +
+                        "of ${cur.codecWidth}x${cur.codecHeight}")
+                    listener?.invoke(true, shownSurface)
                 },
                 // The battery at arrival over the map, on the cluster and in a tile alike (#86).
-                label = { app?.let { com.andrerinas.openheadunit.hud.ArrivalBattery.label(it) } },
+                // On DISPLAY_TYPE_AUXILIARY, Google Maps already shows its battery % inside its
+                // bottom bar and places its speed limit/speedometer in the bottom-right corner;
+                // hide MG4Link's drop there while Maps is providing its forecast (keep it for Waze
+                // and for DISPLAY_TYPE_CLUSTER).
+                label = {
+                    if (ClusterSinkProbe.isAuxiliaryActive &&
+                        com.andrerinas.openheadunit.vehicle.MapsEnergyForecast.current() != null
+                    ) {
+                        null
+                    } else {
+                        app?.let { com.andrerinas.openheadunit.hud.ArrivalBattery.label(it) }
+                    }
+                },
                 labelScale = com.andrerinas.openheadunit.hud.ArrivalBattery.scale(ClusterSinkProbe.declaredDensity),
                 cornerRadius = mask.first,
                 edgeFade = mask.second,
             )
-            val input = created.start()
+            val input = try {
+                created.start()
+            } catch (t: Throwable) {
+                created.release()
+                throw t
+            }
             if (input != null) {
                 synchronized(tileLock) { blit = created }
                 copyLayout = l
@@ -524,6 +640,7 @@ object ClusterVideo {
     /** The session ended: the decoder goes, the tile is kept for the next session. */
     fun stop() {
         val ft = synchronized(feedLock) {
+            sessionActive = false
             stoppingCount++
             feedGeneration++
             feedRunning = false
@@ -533,19 +650,28 @@ object ClusterVideo {
             feedThread = null
             t
         }
+        var stopped = false
         try {
             ft?.interrupt()
             if (ft != null && Thread.currentThread() !== ft) {
                 runCatching { ft.join(300) }
             }
             synchronized(lock) {
-                stopLocked()
-                synchronized(feedLock) { feedQueue.clear() }
+                stopped = stopLocked()
+                synchronized(feedLock) {
+                    sessionActive = false
+                    feedGeneration++
+                    feedQueue.clear()
+                }
                 synchronized(reassemblyLock) {
                     assembler.reset()
                     frame = null
                     assemblingConfig = false
                 }
+                width = 0
+                height = 0
+                layout = null
+                copyLayout = null
                 ranThisSession = false
                 failures = 0
                 retryAfterMs = 0L
@@ -555,9 +681,11 @@ object ClusterVideo {
         } finally {
             synchronized(feedLock) { stoppingCount-- }
         }
+        if (stopped) listener?.invoke(false, null)
     }
 
-    private fun stopLocked() {
+    /** Stops the active codec under [lock]; returns true if a running decoder was stopped. */
+    private fun stopLocked(): Boolean {
         val current = codec
         if (current == null) {
             decodedAnyFrame = false
@@ -565,7 +693,7 @@ object ClusterVideo {
             initialConfigQueued = false
             decodeGate.reset()
             releaseOutput()
-            return
+            return false
         }
         running = false
         codec = null
@@ -585,8 +713,8 @@ object ClusterVideo {
         runCatching { current.release() }
         // The last picture stays on the tile's surface; the next decoder gets its own copy.
         releaseOutput()
-        listener?.invoke(false)
         AppLog.i("ClusterVideo: decoder stopped")
+        return true
     }
 
     private fun startsAt(buf: ByteArray, offset: Int, len: Int): Boolean {
