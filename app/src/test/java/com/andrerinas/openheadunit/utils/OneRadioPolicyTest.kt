@@ -36,4 +36,12 @@ class OneRadioPolicyTest {
         assertTrue(OneRadioPolicy.shouldRestoreStation(pausedByUs = false, forceRestore = true))
         assertTrue(OneRadioPolicy.shouldRestoreStation(pausedByUs = true, forceRestore = true))
     }
+
+    @Test
+    fun `only clear paused flag when Wi-Fi is already active or re-enabling succeeded`() {
+        assertTrue(OneRadioPolicy.shouldClearStationPaused(alreadyActive = true, enableSucceeded = false))
+        assertTrue(OneRadioPolicy.shouldClearStationPaused(alreadyActive = false, enableSucceeded = true))
+        assertTrue(OneRadioPolicy.shouldClearStationPaused(alreadyActive = true, enableSucceeded = true))
+        assertFalse(OneRadioPolicy.shouldClearStationPaused(alreadyActive = false, enableSucceeded = false))
+    }
 }

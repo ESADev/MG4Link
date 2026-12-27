@@ -1540,7 +1540,7 @@ class AapService : Service(), UsbReceiver.Listener {
                 // Never the access point and the car's Wi-Fi client at once: one radio for both.
                 softApCredentialsProvider?.stop()
                 nativeAaHandshakeManager?.invalidateCredentials()
-                if (HotspotManager.isApUp(this@AapService)) {
+                if (HotspotManager.isApUp(this@AapService) || HotspotManager.isStarting) {
                     AppLog.i("AapService: no phone - switching the hotspot off before the car Wi-Fi comes back")
                     HotspotManager.setHotspotEnabled(this@AapService, false)
                 }
@@ -2049,9 +2049,9 @@ class AapService : Service(), UsbReceiver.Listener {
             if (activePhoneHotspotMode == true) {
                 AppLog.i("AapService: Phone hotspot mode active (Head Unit Server :5277) — wireless car hotspot is off; keeping car Wi-Fi on.")
                 serviceScope.launch(Dispatchers.IO) {
-                    if (hotspotWasOurs || HotspotManager.isApUp(this@AapService)) {
+                    if (hotspotWasOurs || HotspotManager.isApUp(this@AapService) || HotspotManager.isStarting) {
                         HotspotManager.setHotspotEnabled(this@AapService, false)
-                        HotspotManager.restorePausedStation(this@AapService, evenIfNotPaused = true)
+                        HotspotManager.restorePausedStation(this@AapService, evenIfNotPaused = keepPhoneHotspotRunning)
                     }
                 }
             } else {

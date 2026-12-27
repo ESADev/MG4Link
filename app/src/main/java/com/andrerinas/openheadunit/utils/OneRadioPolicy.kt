@@ -21,4 +21,8 @@ object OneRadioPolicy {
     /** Restore the car's Wi-Fi client only if MG4Link paused it, unless a mode explicitly requires it (e.g. phone hotspot mode). */
     fun shouldRestoreStation(pausedByUs: Boolean, forceRestore: Boolean): Boolean =
         pausedByUs || forceRestore
+
+    /** Clear the paused flag once the client is already on/enabling or re-enabling succeeded. */
+    fun shouldClearStationPaused(alreadyActive: Boolean, enableSucceeded: Boolean): Boolean =
+        alreadyActive || enableSucceeded
 }

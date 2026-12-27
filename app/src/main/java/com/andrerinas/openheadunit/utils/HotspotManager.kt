@@ -157,24 +157,37 @@ object HotspotManager {
      *   station's channel, 2.4 GHz or a 5 GHz one it may not keep alone (phones could no longer see
      *   it once the station was off, with a 5 GHz home network on an SWI69).
      */
+    private val stationLock = Any()
+    private var startGeneration = 0
+
+    private fun isStartCancelled(generation: Int): Boolean =
+        synchronized(stationLock) { startGeneration != generation }
+
     private fun isStationActive(wifi: WifiManager): Boolean =
         wifi.isWifiEnabled || wifi.wifiState == WifiManager.WIFI_STATE_ENABLING
 
-    private fun pauseStation(context: Context): Boolean {
+    private fun isStationBusy(wifi: WifiManager): Boolean =
+        isStationActive(wifi) || wifi.wifiState == WifiManager.WIFI_STATE_DISABLING
+
+    private fun pauseStation(context: Context, cancelCheck: () -> Boolean = { false }): Boolean {
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val wasActive = isStationActive(wifi)
-        if (!wasActive) return false
-        val freq = try { wifi.connectionInfo?.frequency ?: -1 } catch (e: Exception) { -1 }
-        AppLog.i("HotspotManager: car Wi-Fi station is on (frequency=$freq MHz), sharing the single radio with the AP - switching it off while wireless Android Auto is in use")
-        @Suppress("DEPRECATION")
-        val ok = try { wifi.setWifiEnabled(false) } catch (e: Exception) {
-            AppLog.w("HotspotManager: could not switch the car Wi-Fi off: ${e.message}"); false
-        }
-        if (OneRadioPolicy.shouldRecordStationPaused(wasActive, ok)) {
-            stationPrefs(context).edit().putBoolean(KEY_STATION_PAUSED, true).apply()
+        val ok = synchronized(stationLock) {
+            if (cancelCheck()) return false
+            val wasActive = isStationActive(wifi)
+            if (!wasActive) return false
+            val freq = try { wifi.connectionInfo?.frequency ?: -1 } catch (e: Exception) { -1 }
+            AppLog.i("HotspotManager: car Wi-Fi station is on (frequency=$freq MHz), sharing the single radio with the AP - switching it off while wireless Android Auto is in use")
+            @Suppress("DEPRECATION")
+            val disabled = try { wifi.setWifiEnabled(false) } catch (e: Exception) {
+                AppLog.w("HotspotManager: could not switch the car Wi-Fi off: ${e.message}"); false
+            }
+            if (OneRadioPolicy.shouldRecordStationPaused(wasActive, disabled)) {
+                stationPrefs(context).edit().putBoolean(KEY_STATION_PAUSED, true).apply()
+            }
+            disabled
         }
         val deadline = System.currentTimeMillis() + AP_STATE_TIMEOUT_MS
-        while (ok && isStationActive(wifi) && System.currentTimeMillis() < deadline) {
+        while (ok && isStationBusy(wifi) && !cancelCheck() && System.currentTimeMillis() < deadline) {
             try { Thread.sleep(200) } catch (e: InterruptedException) { break }
         }
         return ok
@@ -310,24 +323,44 @@ object HotspotManager {
      */
     fun restorePausedStation(context: Context, evenIfNotPaused: Boolean = false) {
         val prefs = stationPrefs(context)
-        val wasPaused = prefs.getBoolean(KEY_STATION_PAUSED, false)
-        if (!OneRadioPolicy.shouldRestoreStation(wasPaused, evenIfNotPaused)) return
-        prefs.edit().putBoolean(KEY_STATION_PAUSED, false).apply()
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (isStationActive(wifi)) return
-        // One radio: the client only comes back once the access point is really down. A client
-        // joining a 2.4 GHz network while the AP is still up drags the next AP onto 2.4 GHz.
+        synchronized(stationLock) {
+            val wasPaused = prefs.getBoolean(KEY_STATION_PAUSED, false)
+            if (!OneRadioPolicy.shouldRestoreStation(wasPaused, evenIfNotPaused)) return
+            if (isStationActive(wifi)) {
+                if (wasPaused && OneRadioPolicy.shouldClearStationPaused(alreadyActive = true, enableSucceeded = false)) {
+                    prefs.edit().putBoolean(KEY_STATION_PAUSED, false).apply()
+                }
+                return
+            }
+        }
+        // One radio: the client only comes back once the access point is really down and no
+        // start sweep is running. A client joining a 2.4 GHz network while the AP is still up
+        // drags the next AP onto 2.4 GHz.
         val deadline = System.currentTimeMillis() + AP_STATE_TIMEOUT_MS
-        while (isApUp(context) && System.currentTimeMillis() < deadline) {
+        while ((isApUp(context) || startInFlight) && System.currentTimeMillis() < deadline) {
             try { Thread.sleep(200) } catch (e: InterruptedException) { break }
         }
-        if (isApUp(context)) {
-            AppLog.w("HotspotManager: the hotspot is still up after ${AP_STATE_TIMEOUT_MS} ms - leaving the car Wi-Fi off rather than both on the one radio")
-            if (wasPaused) prefs.edit().putBoolean(KEY_STATION_PAUSED, true).apply()
-            return
+        val ok = synchronized(stationLock) {
+            if (isApUp(context) || startInFlight) {
+                AppLog.w("HotspotManager: the hotspot is still up after ${AP_STATE_TIMEOUT_MS} ms - leaving the car Wi-Fi off rather than both on the one radio")
+                return
+            }
+            val stillPaused = prefs.getBoolean(KEY_STATION_PAUSED, false)
+            if (!OneRadioPolicy.shouldRestoreStation(stillPaused, evenIfNotPaused)) return
+            if (isStationActive(wifi)) {
+                if (stillPaused && OneRadioPolicy.shouldClearStationPaused(alreadyActive = true, enableSucceeded = false)) {
+                    prefs.edit().putBoolean(KEY_STATION_PAUSED, false).apply()
+                }
+                return
+            }
+            @Suppress("DEPRECATION")
+            val enabled = try { wifi.setWifiEnabled(true) } catch (e: Exception) { false }
+            if (stillPaused && OneRadioPolicy.shouldClearStationPaused(alreadyActive = false, enableSucceeded = enabled)) {
+                prefs.edit().putBoolean(KEY_STATION_PAUSED, false).apply()
+            }
+            enabled
         }
-        @Suppress("DEPRECATION")
-        val ok = try { wifi.setWifiEnabled(true) } catch (e: Exception) { false }
         AppLog.i("HotspotManager: no phone for wireless Android Auto - switching the car Wi-Fi back on (ok=$ok)")
     }
 
@@ -358,7 +391,10 @@ object HotspotManager {
         // Disabling has no band to choose and nothing to confirm afterwards, and never collides
         // with a start: only one caller ever asks for it.
         if (!enabled) {
-            apDraggedOff5Ghz = false
+            synchronized(stationLock) {
+                startGeneration++
+                apDraggedOff5Ghz = false
+            }
             return startOnBand(context, enabled = false, band = ApBand.BAND_5GHZ).attempted
         }
 
@@ -369,53 +405,79 @@ object HotspotManager {
             return true
         }
 
-        // One radio, every start goes through here: the car's Wi-Fi client goes off first, or the
-        // access point follows the client's band and comes up on 2.4 GHz (test, 2026-11-11).
-        // pauseStation remembers it, so the client comes back once the access point is down.
-        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val shared = sharedChannel(context)
-        val keepClient = shared != null || keepStationWhileWaiting(context)
-        val clientOnNonShared = if (shared == null && keepStationWhileWaiting(context)) {
-            val info = try { wifi.connectionInfo } catch (_: Exception) { null }
-            wifi.isWifiEnabled && isClientConnected(info) && SharedRadioPolicy.channelOf(info?.frequency ?: -1) == null
-        } else {
-            false
-        }
-        if (shared != null) {
-            AppLog.i("HotspotManager: keeping the car Wi-Fi on (experimental option) - the hotspot opens on its channel $shared")
-        } else if (keepStationWhileWaiting(context)) {
-            AppLog.i("HotspotManager: keeping the car Wi-Fi on while waiting for either hotspot to connect")
-        } else if (isStationActive(wifi)) {
-            pauseStation(context)
-        }
-        if (!keepClient && !OneRadioPolicy.mayStartAccessPoint(clientOn = isStationActive(wifi))) {
-            AppLog.w("HotspotManager: the car Wi-Fi client is still on after ${AP_STATE_TIMEOUT_MS} ms - not starting the hotspot, it would follow the client's band (2.4 GHz)")
-            return false
-        }
-
-        // Claimed before anything slow runs, or a second caller walks past while the first is
-        // still waiting for the access point.
-        synchronized(this) {
+        // Claimed under stationLock before pausing Wi-Fi or starting the AP so neither a second
+        // hotspot start nor restorePausedStation() can race between pausing the client and
+        // bringing the access point up.
+        val myStartGeneration = synchronized(stationLock) {
             if (startInFlight) {
                 AppLog.i("HotspotManager: A hotspot start is already running; letting it finish rather than starting a second one.")
                 return isApUp(context)
             }
             startInFlight = true
+            startGeneration
         }
 
         // DiPlay CarHotspotController left the station on and let the framework drop it; on the
-        // MG4 the access point then took the station's band, hence the switch-off above.
+        // MG4 the access point then took the station's band, hence the switch-off below.
         try {
+            // One radio, every start goes through here: the car's Wi-Fi client goes off first, or
+            // the access point follows the client's band and comes up on 2.4 GHz (test,
+            // 2026-11-11). pauseStation remembers it, so the client comes back once the access
+            // point is down.
+            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val shared = sharedChannel(context)
+            val keepClient = shared != null || keepStationWhileWaiting(context)
+            val clientOnNonShared = if (shared == null && keepStationWhileWaiting(context)) {
+                val info = try { wifi.connectionInfo } catch (_: Exception) { null }
+                wifi.isWifiEnabled && isClientConnected(info) && SharedRadioPolicy.channelOf(info?.frequency ?: -1) == null
+            } else {
+                false
+            }
+            val cancelCheck = { isStartCancelled(myStartGeneration) }
+            if (shared != null) {
+                AppLog.i("HotspotManager: keeping the car Wi-Fi on (experimental option) - the hotspot opens on its channel $shared")
+            } else if (keepStationWhileWaiting(context)) {
+                AppLog.i("HotspotManager: keeping the car Wi-Fi on while waiting for either hotspot to connect")
+            } else {
+                if (!cancelCheck() && isStationActive(wifi)) pauseStation(context, cancelCheck)
+                if (!cancelCheck() && wifi.wifiState == WifiManager.WIFI_STATE_DISABLING) {
+                    val deadline = System.currentTimeMillis() + AP_STATE_TIMEOUT_MS
+                    while (wifi.wifiState == WifiManager.WIFI_STATE_DISABLING && !cancelCheck() && System.currentTimeMillis() < deadline) {
+                        try { Thread.sleep(200) } catch (e: InterruptedException) { break }
+                    }
+                }
+            }
+            if (cancelCheck()) {
+                AppLog.i("HotspotManager: hotspot start cancelled because disabling was requested while waiting for the car Wi-Fi client")
+                return false
+            }
+            if (!keepClient && !OneRadioPolicy.mayStartAccessPoint(clientOn = isStationBusy(wifi))) {
+                AppLog.w("HotspotManager: the car Wi-Fi client is still on after ${AP_STATE_TIMEOUT_MS} ms - not starting the hotspot, it would follow the client's band (2.4 GHz)")
+                return false
+            }
+
             // 5 GHz only: every MG4 radio hosts its access point there, and Android Auto drops
             // within seconds on 2.4 GHz. The 2.4 GHz retry this replaced only ever took down a
             // 5 GHz access point that was arriving late (#73).
             val band = ApBand.BAND_5GHZ
-            val outcome = startOnBand(context, enabled = true, band = band)
+            val outcome = startOnBand(context, enabled = true, band = band, cancelCheck = cancelCheck)
             val attemptedAny = outcome.attempted
             if (outcome.up) {
+                val committed = synchronized(stationLock) {
+                    if (startGeneration != myStartGeneration) {
+                        false
+                    } else {
+                        lastAcceptedBand = if (outcome.configured) band else null
+                        apDraggedOff5Ghz = clientOnNonShared
+                        true
+                    }
+                }
+                if (!committed) {
+                    AppLog.i("HotspotManager: hotspot came up after disable was requested - turning it back off")
+                    startOnBand(context, enabled = false, band = ApBand.BAND_5GHZ)
+                    return false
+                }
                 AppLog.i(describeApUp(outcome.configured, band))
-                lastAcceptedBand = if (outcome.configured) band else null
-                apDraggedOff5Ghz = clientOnNonShared
                 return true
             }
 
@@ -424,11 +486,33 @@ object HotspotManager {
             // framework says it is on its way: saying no here is what makes a caller start a
             // second, overlapping sweep.
             val grace = if (SoftApStateReader.isEnabling(context)) ENABLING_AP_GRACE_MS else AP_STATE_TIMEOUT_MS
-            if (attemptedAny && awaitApUp(context, grace)) {
+            if (attemptedAny && !cancelCheck() && awaitApUp(context, grace, cancelCheck)) {
+                val committed = synchronized(stationLock) {
+                    if (startGeneration != myStartGeneration) {
+                        false
+                    } else {
+                        lastAcceptedBand = if (outcome.configured) band else null
+                        apDraggedOff5Ghz = clientOnNonShared
+                        true
+                    }
+                }
+                if (!committed) {
+                    AppLog.i("HotspotManager: hotspot came up after disable was requested - turning it back off")
+                    startOnBand(context, enabled = false, band = ApBand.BAND_5GHZ)
+                    return false
+                }
                 AppLog.i("HotspotManager: The access point came up after its window had expired; taking it.")
-                lastAcceptedBand = if (outcome.configured) band else null
-                apDraggedOff5Ghz = clientOnNonShared
                 return true
+            }
+
+            if (cancelCheck()) {
+                if (attemptedAny) {
+                    AppLog.i("HotspotManager: hotspot start cancelled after posting start - turning it back off")
+                    startOnBand(context, enabled = false, band = ApBand.BAND_5GHZ)
+                } else {
+                    AppLog.i("HotspotManager: hotspot start cancelled because disabling was requested")
+                }
+                return false
             }
 
             if (attemptedAny) {
@@ -439,7 +523,9 @@ object HotspotManager {
             warnIfRadioLeftDown(context)
             return false
         } finally {
-            startInFlight = false
+            synchronized(stationLock) {
+                startInFlight = false
+            }
         }
     }
 
@@ -487,17 +573,24 @@ object HotspotManager {
             "HotspotManager: Hotspot is up, but this device refused the request for ${SoftApBandPolicy.describe(band)} — the band is whatever it already had configured, which this app cannot read. If the projection dies seconds after connecting, check the hotspot's channel: Android Auto is known to drop on 2.4 GHz."
         }
 
-    private fun startOnBand(context: Context, enabled: Boolean, band: ApBand): BandOutcome {
+    private fun startOnBand(
+        context: Context,
+        enabled: Boolean,
+        band: ApBand,
+        cancelCheck: () -> Boolean = { false },
+    ): BandOutcome {
         // [BUG_FIX] Must fall through, not return. enableHotspot() only calls
         // setSoftApConfiguration() — it configures an access point, it does not start one — yet
         // its `true` used to short-circuit the whole function, so on API 30+ we wrote the SSID and
         // passphrase, reported success, and ran no start path at all. The hotspot stayed off.
+        if (enabled && cancelCheck()) return BandOutcome(attempted = false, up = false, configured = false)
         val configured = SoftApConfigCompat.enableHotspot(context, enabled, band)
         if (configured) {
             AppLog.i("HotspotManager: SoftAp configuration applied; now starting the hotspot.")
         }
         // Newer API: TetheringManager (official) before ConnectivityManager fallback
         var attempted = false
+        if (enabled && cancelCheck()) return BandOutcome(attempted = false, up = false, configured = configured)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             attempted = tryTetheringManager(context, enabled) || attempted
         }
@@ -505,7 +598,9 @@ object HotspotManager {
         // "Modify system settings" access (WRITE_SETTINGS). Without it the framework throws a
         // SecurityException, so check first and surface a clear, actionable message instead.
         if (AppPermissions.isWriteSettingsGranted(context)) {
+            if (enabled && cancelCheck()) return BandOutcome(attempted, up = false, configured = configured)
             attempted = tryConnectivityManager(context, enabled) || attempted
+            if (enabled && cancelCheck()) return BandOutcome(attempted, up = false, configured = configured)
             attempted = tryLegacyWifiManager(context, enabled) || attempted
         } else {
             AppLog.w("HotspotManager: Cannot enable the hotspot without the \"Modify system settings\" permission (WRITE_SETTINGS). Grant it in the setup wizard or Settings > Permissions.")
@@ -519,7 +614,7 @@ object HotspotManager {
         // on one head unit the framework refused it a millisecond later ("Tethering is already
         // active or in recovering") while this method reported success and logged nothing at all.
         // Only "an access point is up" is worth reporting as success.
-        return BandOutcome(attempted, up = awaitApUp(context), configured = configured)
+        return BandOutcome(attempted, up = awaitApUp(context, cancelCheck = cancelCheck), configured = configured)
     }
 
     /**
@@ -547,9 +642,14 @@ object HotspotManager {
      * `getWifiApState()` is hidden but widely present; where it is blocked, fall back to looking
      * for the interface, which is what a running access point is from the outside anyway.
      */
-    private fun awaitApUp(context: Context, timeoutMs: Long = AP_STATE_TIMEOUT_MS): Boolean {
+    private fun awaitApUp(
+        context: Context,
+        timeoutMs: Long = AP_STATE_TIMEOUT_MS,
+        cancelCheck: () -> Boolean = { false },
+    ): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (true) {
+            if (cancelCheck()) return false
             if (isApUp(context)) return true
             if (System.currentTimeMillis() >= deadline) return false
             try { Thread.sleep(150) } catch (e: InterruptedException) { return false }
