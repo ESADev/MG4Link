@@ -1,3 +1,10 @@
+# MG4Link 2.3.2-beta4
+
+- **Smoother video & lower decode delay:** enables MediaTek's low-latency hardware decoding mode (`DecNoReorderMode`) on compatible H.264 streams (cutting decode latency from ~45 ms to ~5 ms), fixes periodic video stutter on the MG4 screen, pauses hidden extra-map decoding when unused, and stops mirroring Android Auto onto the unused second display on SWI69 when the cluster map is off.
+- **Optional 60 fps video:** added a *Video frame rate* setting in the advanced display settings to switch between 30 fps and 60 fps (best over USB or 5 GHz Wi-Fi).
+- **Ultra-low-latency audio:** uses low-latency audio output (`FastMixer`), uncompressed PCM music over USB, and synchronous AAC decoding on wireless links, plus a new **Min** (0 ms) music buffer preset, greatly reducing delay on video playback, track changes, and navigation prompts.
+- **Lower CPU/RAM usage & faster response:** broad optimizations across USB/Wi-Fi transport, audio, video, vehicle sensors, and cluster overlays.
+
 # MG4Link 2.3.2-beta3
 
 - **Phone hotspot audio (2.4 GHz):** MG4Link now detects the Wi-Fi band of the phone's hotspot automatically and switches music to lighter AAC audio on 2.4 GHz links to reduce skipping and dropouts (#115).
