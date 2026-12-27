@@ -26,13 +26,15 @@ class DecoderConfigLadderTest {
             for (sdk in listOf(16, 21, 27, 29, 30, 34)) {
                 for (feature in listOf(true, false)) {
                     for (requested in listOf(true, false)) {
-                        val tiers = DecoderConfigLadder.tiers(name, sdk, feature, requested)
-                        assertTrue("$name/$sdk: no rungs at all", tiers.isNotEmpty())
-                        assertEquals(
-                            "$name/$sdk/feature=$feature/requested=$requested must end with no optional keys",
-                            DecoderConfigLadder.NO_OPTIONAL_KEYS,
-                            tiers.last()
-                        )
+                        for (noReorder in listOf(true, false)) {
+                            val tiers = DecoderConfigLadder.tiers(name, sdk, feature, requested, noReorder)
+                            assertTrue("$name/$sdk: no rungs at all", tiers.isNotEmpty())
+                            assertEquals(
+                                "$name/$sdk/feature=$feature/requested=$requested/noReorder=$noReorder must end with no optional keys",
+                                DecoderConfigLadder.NO_OPTIONAL_KEYS,
+                                tiers.last()
+                            )
+                        }
                     }
                 }
             }
@@ -76,12 +78,14 @@ class DecoderConfigLadderTest {
         for (name in listOf(mtk, qcom, exynos, amlogic, hisi)) {
             for (sdk in listOf(27, 30, 34)) {
                 for (feature in listOf(true, false)) {
-                    val rich = DecoderConfigLadder.tiers(name, sdk, feature, lowLatencyRequested = true).first()
-                    assertTrue(
-                        "$name/$sdk/feature=$feature set both spellings: ${rich.integerKeys.keys}",
-                        !(rich.integerKeys.containsKey(DecoderConfigLadder.KEY_LOW_LATENCY) &&
-                            rich.integerKeys.keys.any { it != DecoderConfigLadder.KEY_LOW_LATENCY })
-                    )
+                    for (noReorder in listOf(true, false)) {
+                        val rich = DecoderConfigLadder.tiers(name, sdk, feature, lowLatencyRequested = true, mtkNoReorder = noReorder).first()
+                        assertTrue(
+                            "$name/$sdk/feature=$feature/noReorder=$noReorder set both spellings: ${rich.integerKeys.keys}",
+                            !(rich.integerKeys.containsKey(DecoderConfigLadder.KEY_LOW_LATENCY) &&
+                                rich.integerKeys.keys.any { it != DecoderConfigLadder.KEY_LOW_LATENCY })
+                        )
+                    }
                 }
             }
         }
@@ -115,5 +119,109 @@ class DecoderConfigLadderTest {
         assertEquals(mapOf(DecoderConfigLadder.MTK_LOW_LATENCY to 1), DecoderConfigLadder.vendorLowLatencyKeys("c2.mtk.hevc.decoder"))
         assertEquals(mapOf(DecoderConfigLadder.QUALCOMM_LOW_LATENCY to 1), DecoderConfigLadder.vendorLowLatencyKeys("c2.qti.avc.decoder"))
         assertEquals(mapOf(DecoderConfigLadder.EXYNOS_LOW_LATENCY to 1), DecoderConfigLadder.vendorLowLatencyKeys("c2.exynos.hevc.decoder"))
+    }
+
+    @Test
+    fun `mtkNoReorder adds enableDecNoReorder on pre-API-30 MTK OMX decoders with empty fallback`() {
+        val tiers = DecoderConfigLadder.tiers(
+            codecName = "OMX.MTK.VIDEO.DECODER.AVC",
+            sdkInt = 28,
+            advertisesLowLatencyFeature = false,
+            lowLatencyRequested = false,
+            mtkNoReorder = true,
+        )
+        assertEquals(2, tiers.size)
+        assertEquals("mtk-no-reorder", tiers[0].label)
+        assertEquals(mapOf(DecoderConfigLadder.MTK_NO_REORDER to 1), tiers[0].integerKeys)
+        assertEquals(DecoderConfigLadder.NO_OPTIONAL_KEYS, tiers[1])
+    }
+
+    @Test
+    fun `mtkNoReorder is ignored on non-MTK, Codec2, or API 30+ decoders`() {
+        val cases = listOf(
+            "OMX.qcom.video.decoder.avc" to 28,
+            "c2.mtk.avc.decoder" to 28,
+            "OMX.MTK.VIDEO.DECODER.AVC" to 30,
+            "OMX.MTK.VIDEO.DECODER.AVC" to 34,
+        )
+        for ((name, sdk) in cases) {
+            val tiers = DecoderConfigLadder.tiers(
+                codecName = name,
+                sdkInt = sdk,
+                advertisesLowLatencyFeature = false,
+                lowLatencyRequested = false,
+                mtkNoReorder = true,
+            )
+            assertEquals("$name/$sdk should not get mtkNoReorder", listOf(DecoderConfigLadder.NO_OPTIONAL_KEYS), tiers)
+        }
+    }
+
+    @Test
+    fun `mtkNoReorder combines with vendor low-latency tier and keeps standalone vendor fallback`() {
+        val tiers = DecoderConfigLadder.tiers(
+            codecName = "OMX.MTK.VIDEO.DECODER.AVC",
+            sdkInt = 28,
+            advertisesLowLatencyFeature = false,
+            lowLatencyRequested = true,
+            mtkNoReorder = true,
+        )
+        assertEquals(4, tiers.size)
+        assertEquals("vendor+mtk-no-reorder", tiers[0].label)
+        assertEquals(
+            mapOf(DecoderConfigLadder.MTK_LOW_LATENCY to 1, DecoderConfigLadder.MTK_NO_REORDER to 1),
+            tiers[0].integerKeys
+        )
+        assertEquals("vendor", tiers[1].label)
+        assertEquals(mapOf(DecoderConfigLadder.MTK_LOW_LATENCY to 1), tiers[1].integerKeys)
+        assertEquals("mtk-no-reorder", tiers[2].label)
+        assertEquals(mapOf(DecoderConfigLadder.MTK_NO_REORDER to 1), tiers[2].integerKeys)
+        assertEquals(DecoderConfigLadder.NO_OPTIONAL_KEYS, tiers[3])
+    }
+
+    @Test
+    fun `API 30+ lowLatencyRequested without feature keeps vendor key without mtkNoReorder`() {
+        val tiers = DecoderConfigLadder.tiers(
+            codecName = "OMX.MTK.VIDEO.DECODER.AVC",
+            sdkInt = 30,
+            advertisesLowLatencyFeature = false,
+            lowLatencyRequested = true,
+            mtkNoReorder = true,
+        )
+        assertEquals(2, tiers.size)
+        assertEquals(mapOf(DecoderConfigLadder.MTK_LOW_LATENCY to 1), tiers[0].integerKeys)
+        assertEquals(DecoderConfigLadder.NO_OPTIONAL_KEYS, tiers[1])
+    }
+
+    @Test
+    fun `isMtkOmxVideoDecoder matches only MTK OMX video decoders`() {
+        assertTrue(DecoderConfigLadder.isMtkOmxVideoDecoder("OMX.MTK.VIDEO.DECODER.AVC"))
+        assertTrue(DecoderConfigLadder.isMtkOmxVideoDecoder("omx.mtk.video.decoder.hevc"))
+        assertEquals(false, DecoderConfigLadder.isMtkOmxVideoDecoder("OMX.MTK.VIDEO.ENCODER.AVC"))
+        assertEquals(false, DecoderConfigLadder.isMtkOmxVideoDecoder("OMX.MTK.AUDIO.DECODER.AAC"))
+        assertEquals(false, DecoderConfigLadder.isMtkOmxVideoDecoder("c2.mtk.avc.decoder"))
+    }
+
+    @Test
+    fun `isZeroReorderH264 accepts zero-reorder streams and rejects B-frame or unparsed streams`() {
+        val aaBaseline = ParameterSetInspector.H264Sps(
+            profileIdc = 66, levelIdc = 40, picOrderCntType = 2, maxNumRefFrames = 1,
+            width = 1920, height = 1080, vuiPresent = true, bitstreamRestrictionPresent = true,
+            maxNumReorderFrames = 0, maxDecFrameBuffering = 1,
+        )
+        val baselineNoVui = aaBaseline.copy(vuiPresent = false, bitstreamRestrictionPresent = false, maxNumReorderFrames = null, maxDecFrameBuffering = null)
+        val baselineDeclaredReorder = aaBaseline.copy(maxNumReorderFrames = 1)
+        val mainPoc2 = baselineNoVui.copy(profileIdc = 77, picOrderCntType = 2)
+        val highDeclaredZero = aaBaseline.copy(profileIdc = 100, picOrderCntType = 0, maxNumReorderFrames = 0)
+        val mainWithReorder = aaBaseline.copy(profileIdc = 77, picOrderCntType = 0, maxNumReorderFrames = 2)
+        val highNoVuiPoc0 = baselineNoVui.copy(profileIdc = 100, picOrderCntType = 0)
+
+        assertTrue(DecoderConfigLadder.isZeroReorderH264(aaBaseline))
+        assertTrue(DecoderConfigLadder.isZeroReorderH264(baselineNoVui))
+        assertTrue(DecoderConfigLadder.isZeroReorderH264(mainPoc2))
+        assertTrue(DecoderConfigLadder.isZeroReorderH264(highDeclaredZero))
+        assertEquals(false, DecoderConfigLadder.isZeroReorderH264(baselineDeclaredReorder))
+        assertEquals(false, DecoderConfigLadder.isZeroReorderH264(mainWithReorder))
+        assertEquals(false, DecoderConfigLadder.isZeroReorderH264(highNoVuiPoc0))
+        assertEquals(false, DecoderConfigLadder.isZeroReorderH264(null))
     }
 }

@@ -725,11 +725,13 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
 
     /** True when this launch only forwards to DiAuto's home screen (see the AllGo-named subclass). */
     protected open fun redirectsHome(): Boolean = false
+    private var redirectedHome = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         openScreens++
-        if (redirectsHome()) return
+        redirectedHome = redirectsHome()
+        if (redirectedHome) return
         // The car's pull-down is decided by the name this screen opened under, so it holds for as
         // long as the screen does: changing the option later applies at the next opening. MG4 Dash
         // is told now, not when the option changes, so its strip never lets the top through while
@@ -923,6 +925,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
 
     override fun onPause() {
         performanceHandler.removeCallbacks(mapsModelOverlayRunnable)
+        phantomDisplayBlanker.onPause()
         isForeground = false
         AppLog.i("AapProjectionActivity: onPause")
         if (mg4DashStripObserverRegistered) {
@@ -975,6 +978,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
             }
         }
         isForeground = true
+        if (!redirectedHome) phantomDisplayBlanker.onResume(this)
         AppLog.i("AapProjectionActivity: onResume")
         reportImmersiveToMg4Dash()
         com.allgo.app.androidauto.RelayState.screen(true)
@@ -1270,11 +1274,15 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         App.isPiPActive = isInPictureInPictureMode
         if (isInPictureInPictureMode) {
+            phantomDisplayBlanker.onPause()
             // Hide UI elements during PiP (like the loading overlay)
             findViewById<View>(R.id.loading_overlay)?.visibility = View.GONE
         } else {
             // Restore UI if needed
             setFullscreen()
+            if (!redirectedHome && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                phantomDisplayBlanker.onResume(this)
+            }
         }
     }
 
@@ -1760,8 +1768,10 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
     }
 
     private val bydFullscreen = com.andrerinas.openheadunit.utils.BydFullscreen()
+    private val phantomDisplayBlanker = PhantomDisplayBlanker()
 
     override fun onDestroy() {
+        phantomDisplayBlanker.release()
         bydFullscreen.release()
         super.onDestroy()
         openScreens = (openScreens - 1).coerceAtLeast(0)

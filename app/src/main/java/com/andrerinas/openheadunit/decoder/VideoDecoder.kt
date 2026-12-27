@@ -122,6 +122,11 @@ class VideoDecoder(
         private const val MAX_PLAUSIBLE_WIDTH = 7680
         private const val MAX_PLAUSIBLE_HEIGHT = 4320
 
+        // Ceiling on a cached parameter-set NAL body (SPS/PPS/VPS) kept in memory or passed as CSD.
+        // Real parameter sets are tens of bytes; capping avoids pinning a corrupt multi-megabyte
+        // packet whose NAL header flipped to SPS/PPS (or whose trailing start code was lost).
+        private const val MAX_CACHED_CSD_BYTES = 4096
+
         /**
          * Checks if H.265 (HEVC) hardware decoding is supported on the current device.
          */
@@ -255,6 +260,16 @@ class VideoDecoder(
     // want out of them do not change mid-stream, so logging them once keeps the diagnostic out of
     // the hot path while still putting it in every bug report.
     private var loggedParameterSet = false
+    // Session-scoped (guarded by synchronized(this)): true once the H.264 SPS has proven output
+    // order == decode order (no B-frame reordering), unlocking MTK OMX DecNoReorderMode.
+    private var streamZeroReorderH264 = false
+    private var lastEvaluatedSps: ByteArray? = null
+    private var lastEvaluatedSpsWidth = 0
+    private var lastEvaluatedSpsHeight = 0
+    private var pendingSpsDimensions = false
+    // Codec-instance-scoped (guarded by synchronized(this)): true only while the active MediaCodec
+    // was configured with DecoderConfigLadder.MTK_NO_REORDER.
+    private var codecConfiguredWithMtkNoReorder = false
     // One-shot per codec start: what we asked KEY_MAX_INPUT_SIZE for, and what the component
     // actually handed back. #839 measured a 2MB request answered with eight buffers of that size,
     // 16MB of graphics memory for input alone on a 1GB unit, and nothing in our own log said so.
@@ -774,6 +789,9 @@ class VideoDecoder(
                 }
             } catch (e: Exception) {}
             feedThread = null
+            // The codec instance that could have scheduled a restart is now stopped and joined.
+            decoderNeedsRestart = false
+            decoderRestartReason = null
             clearFrameQueue()
             // Pooled frames grow to the largest ever seen and never shrink, so a 4K session would
             // otherwise pin that size for the life of the process.
@@ -826,12 +844,18 @@ class VideoDecoder(
                 mHeight = 0
                 codecConfigured = false
                 loggedParameterSet = false
+                streamZeroReorderH264 = false
+                lastEvaluatedSps = null
+                lastEvaluatedSpsWidth = 0
+                lastEvaluatedSpsHeight = 0
+                pendingSpsDimensions = false
                 // Session-scoped, like everything else in this block: a restart does not change what
                 // the phone is sending, so a change reported across one would be reporting the
                 // tracker's own amnesia.
                 parameterSetTracker.reset()
                 loggedContentKinds.clear()
             }
+            codecConfiguredWithMtkNoReorder = false
             lastFrameRenderedMs = 0L
             // Presentation timestamps restart near zero on the next configure, so a stamp left
             // pending here would be confirmed by the new codec's very first frame.
@@ -925,6 +949,18 @@ class VideoDecoder(
                                 currentCodecType = fallbackType
                                 codecFallbackUsed = true
                                 restartsSinceLastFrame = 0
+                                // Drop CSD and SPS state from the previous codec family before switching.
+                                vps = null
+                                sps = null
+                                pps = null
+                                codecConfigured = false
+                                streamZeroReorderH264 = false
+                                lastEvaluatedSps = null
+                                lastEvaluatedSpsWidth = 0
+                                lastEvaluatedSpsHeight = 0
+                                pendingSpsDimensions = false
+                                loggedParameterSet = false
+                                parameterSetTracker.reset()
                             }
                         } else {
                             AppLog.e("Both codec types failed to render a frame this session. Giving up to avoid an infinite restart loop.")
@@ -963,6 +999,17 @@ class VideoDecoder(
             }
 
 
+            // Keep H.264 zero-reorder tracking synchronized with live parameter sets before
+            // enqueuing. If the stream switches mid-session off zero-reorder while DecNoReorderMode
+            // is active, rebuild the codec synchronously here (without dropping this packet or
+            // counting toward failure escalation).
+            var syncedH264Sps = false
+            var rebuiltForReorder = false
+            if (codec != null && currentCodecType == CodecType.H264) {
+                syncedH264Sps = true
+                rebuiltForReorder = syncH264ReorderState(frameData, frameOffset, size)
+            }
+
             // Initialization phase: detect codec and configuration (SPS/PPS).
             // Only runs the detection heuristic on the very first init of the session; once a
             // codec type is pinned (see codecTypePinned), restarts reuse it directly instead of
@@ -993,19 +1040,35 @@ class VideoDecoder(
                 }
                 currentCodecType = typeToUse
 
-                if (!codecConfigured) {
+                if (!codecConfigured && !syncedH264Sps) {
                     scanAndApplyConfig(frameData, frameOffset, size, typeToUse)
+                } else if (typeToUse == CodecType.H264 && !syncedH264Sps &&
+                    vps == null && streamTypeSeen != CodecType.H265
+                ) {
+                    // Already configured for H.264 (e.g. initial SPS arrived while mSurface was
+                    // null); pick up any changed SPS/PPS on this packet before starting the decoder.
+                    syncH264ReorderState(frameData, frameOffset, size)
+                }
 
-                    if (mWidth == 0) {
-                         // Fallback dimensions if SPS/PPS parsing fails or is missing
-                         val negotiatedW = HeadUnitScreenConfig.getNegotiatedWidth()
-                         val negotiatedH = HeadUnitScreenConfig.getNegotiatedHeight()
-                         if (negotiatedW > 0 && negotiatedH > 0) {
-                             AppLog.i("Fallback to negotiated dimensions: ${negotiatedW}x${negotiatedH}")
-                             mWidth = negotiatedW
-                             mHeight = negotiatedH
-                             dimensionsListener?.onVideoDimensionsChanged(mWidth, mHeight)
-                         }
+                if (pendingSpsDimensions && typeToUse == CodecType.H264 &&
+                    vps == null && streamTypeSeen != CodecType.H265 &&
+                    lastEvaluatedSpsWidth > 0 && lastEvaluatedSpsHeight > 0
+                ) {
+                    // A changed H.264 SPS updated csd-0 while the previous codec was live; apply
+                    // its dimensions now that outputThread is stopped, even if this packet is a P-frame.
+                    applyStreamDimensions(lastEvaluatedSpsWidth, lastEvaluatedSpsHeight, CodecType.H264)
+                    pendingSpsDimensions = false
+                }
+
+                if (mWidth == 0) {
+                    // Fallback dimensions if SPS/PPS parsing fails or is missing
+                    val negotiatedW = HeadUnitScreenConfig.getNegotiatedWidth()
+                    val negotiatedH = HeadUnitScreenConfig.getNegotiatedHeight()
+                    if (negotiatedW > 0 && negotiatedH > 0) {
+                        AppLog.i("Fallback to negotiated dimensions: ${negotiatedW}x${negotiatedH}")
+                        mWidth = negotiatedW
+                        mHeight = negotiatedH
+                        dimensionsListener?.onVideoDimensionsChanged(mWidth, mHeight)
                     }
                 }
 
@@ -1013,6 +1076,12 @@ class VideoDecoder(
                 if (mWidth == 0 || mHeight == 0) return
 
                 start(typeToUse.mimeType, mWidth, mHeight)
+                if (rebuiltForReorder && codec == null && mSurface?.isValid == true && decoderNeedsRestart) {
+                    // Tearing down the live codec dropped its outputThread; if rebuild failed on a
+                    // still-valid surface and the screen stays static afterward, arm transport
+                    // recovery right away (leaving surface-loss aborts quiet, as start() intends).
+                    onDecoderError?.invoke("sps_reorder_changed")
+                }
             }
 
             if (codec == null) return
@@ -1250,32 +1319,18 @@ class VideoDecoder(
      * Splits a combined packet into multiple NAL units and normalizes start codes.
      */
     private fun forEachNalUnit(buffer: ByteArray, offset: Int, size: Int, callback: (ByteArray, Int) -> Unit) {
-        var currentPos = offset
         val limit = offset + size
+        var current = findAnnexBStartCode(buffer, offset, limit)
 
-        while (currentPos < limit - 3) {
-            var nalStart = -1
-            var startCodeLen = 0
+        while (current >= 0L) {
+            val nalStart = (current ushr 32).toInt()
+            val startCodeLen = (current and 0xFFFFL).toInt()
+            val bodyStart = nalStart + startCodeLen
+            if (bodyStart >= limit) break
 
-            for (i in currentPos until limit - 3) {
-                if (buffer[i].toInt() == 0 && buffer[i+1].toInt() == 0) {
-                    if (buffer[i+2].toInt() == 0 && buffer[i+3].toInt() == 1) {
-                        nalStart = i; startCodeLen = 4; break
-                    } else if (buffer[i+2].toInt() == 1) {
-                        nalStart = i; startCodeLen = 3; break
-                    }
-                }
-            }
-
-            if (nalStart != -1) {
-                var nalEnd = limit
-                for (j in (nalStart + startCodeLen) until limit - 3) {
-                    if (buffer[j].toInt() == 0 && buffer[j+1].toInt() == 0 &&
-                        (buffer[j+2].toInt() == 1 || (buffer[j+2].toInt() == 0 && buffer[j+3].toInt() == 1))) {
-                        nalEnd = j; break
-                    }
-                }
-
+            val next = findAnnexBStartCode(buffer, bodyStart, limit)
+            val nalEnd = if (next >= 0L) (next ushr 32).toInt() else limit
+            if (nalEnd > bodyStart) {
                 val rawNal = buffer.copyOfRange(nalStart, nalEnd)
                 val fixedNal = if (startCodeLen == 3) {
                     // Normalize to 4-byte start codes for better decoder compatibility
@@ -1284,9 +1339,9 @@ class VideoDecoder(
                     }
                 } else rawNal
 
-                callback(fixedNal, if (startCodeLen == 3) 4 else 4)
-                currentPos = nalEnd
-            } else break
+                callback(fixedNal, 4)
+            }
+            current = next
         }
     }
 
@@ -1309,18 +1364,302 @@ class VideoDecoder(
      * here is a question about `num_ref_frames` and `bitstream_restriction`, so print them rather
      * than assume either way. Read-only - nothing modifies the bitstream.
      */
-    private fun applyParameterSet(nalData: ByteArray, headerLen: Int, type: CodecType) {
+    private fun packetMayCarryH264Sps(data: ByteArray, offset: Int, size: Int): Boolean {
+        if (size < 4) return false
+        val limit = offset + size
+        var i = offset
+        // Skip optional Annex B.1.1 leading_zero_8bits before the first start code.
+        while (i <= limit - 4 && data[i].toInt() == 0 && data[i + 1].toInt() == 0 &&
+            data[i + 2].toInt() == 0 && data[i + 3].toInt() == 0
+        ) {
+            i++
+        }
+        val firstHeader = when {
+            i <= limit - 3 && data[i].toInt() == 0 && data[i + 1].toInt() == 0 && data[i + 2].toInt() == 1 ->
+                i + 3
+            i <= limit - 4 && data[i].toInt() == 0 && data[i + 1].toInt() == 0 &&
+                data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 ->
+                i + 4
+            else -> return false
+        }
+        if (firstHeader >= limit) return false
+        // In Annex B H.264, bare VCL slices (P/B 1..4, IDR 5) cannot precede an SPS; skipping
+        // them rejects 99%+ of frames in O(1) while admitting every legal non-VCL prefix.
+        return (data[firstHeader].toInt() and 0x1F) !in 1..5
+    }
+
+    /**
+     * Finds the next Annex B start code (`00 00 01` or `00 00 00 01`) in `[from, limit)`.
+     * Returns `(startPos.toLong() shl 32) or startCodeLen.toLong()`, or `-1L` if none exists.
+     */
+    private fun findAnnexBStartCode(data: ByteArray, from: Int, limit: Int): Long {
+        var i = from
+        while (i <= limit - 3) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                if (data[i + 2].toInt() == 1) {
+                    return (i.toLong() shl 32) or 3L
+                }
+                if (i <= limit - 4 && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
+                    return (i.toLong() shl 32) or 4L
+                }
+            }
+            i++
+        }
+        return -1L
+    }
+
+    /**
+     * Compares a 4-byte-start-code Annex B NAL (`[0, 0, 0, 1, body...]`) against an in-place NAL
+     * body slice `[bodyOffset, bodyOffset + bodyLen)` with zero allocations.
+     */
+    private fun annexBNalBodyMatches(annexB: ByteArray?, data: ByteArray, bodyOffset: Int, bodyLen: Int): Boolean {
+        if (annexB == null || annexB.size != bodyLen + 4) return false
+        for (i in 0 until bodyLen) {
+            if (annexB[4 + i] != data[bodyOffset + i]) return false
+        }
+        return true
+    }
+
+    private fun makeAnnexBNal(data: ByteArray, bodyOffset: Int, bodyLen: Int): ByteArray =
+        ByteArray(bodyLen + 4).apply {
+            this[3] = 1
+            System.arraycopy(data, bodyOffset, this, 4, bodyLen)
+        }
+
+    /**
+     * Synchronously tracks H.264 SPS zero-reorder state and CSD on the transport thread
+     * (`synchronized(this)`).
+     *
+     * Walks only the leading non-VCL Annex B NAL headers in-place (stopping immediately at the
+     * first VCL slice `1..5`, so ordinary P-frames, AUD/SEI-prefixed P-frames, and repeated
+     * keyframes do zero heap allocations and never scan IDR slice payloads).
+     *
+     * Returns `true` if a live `DecNoReorderMode` codec was synchronously torn down for rebuild.
+     */
+    private fun syncH264ReorderState(data: ByteArray, offset: Int, size: Int): Boolean {
+        if (vps != null || streamTypeSeen == CodecType.H265) return false
+        if (!packetMayCarryH264Sps(data, offset, size)) return false
+        val limit = offset + size
+        var current = findAnnexBStartCode(data, offset, limit)
+        if (current < 0L) return false
+
+        var spsCount = 0
+        var firstSpsBodyStart = 0
+        var firstSpsBodyLen = 0
+        var lastSpsBodyStart = 0
+        var lastSpsBodyLen = 0
+        var ppsBodyStart = 0
+        var ppsBodyLen = 0
+
+        while (current >= 0L) {
+            val nalStart = (current ushr 32).toInt()
+            val scLen = (current and 0xFFFFL).toInt()
+            val bodyStart = nalStart + scLen
+            if (bodyStart >= limit) break
+
+            val nalType = data[bodyStart].toInt() and 0x1F
+            // Stop at the first VCL slice (1..5): never scan the 50-500 KB IDR/P payload.
+            if (nalType in 1..5) break
+
+            val next = findAnnexBStartCode(data, bodyStart, limit)
+            val nalEnd = if (next >= 0L) (next ushr 32).toInt() else limit
+            val bodyLen = nalEnd - bodyStart
+            if (bodyLen > 0) {
+                when (nalType) {
+                    7 -> {
+                        spsCount++
+                        if (spsCount == 1) {
+                            firstSpsBodyStart = bodyStart
+                            firstSpsBodyLen = bodyLen
+                        }
+                        lastSpsBodyStart = bodyStart
+                        lastSpsBodyLen = bodyLen
+                    }
+                    8 -> {
+                        ppsBodyStart = bodyStart
+                        ppsBodyLen = bodyLen
+                    }
+                }
+            }
+            current = next
+        }
+
+        // Fast path: standalone PPS or single unchanged SPS -> keep pps in sync with zero copies
+        // when unchanged (and clear stale pps if an oversized PPS arrived).
+        if (spsCount == 0) {
+            if (ppsBodyLen > MAX_CACHED_CSD_BYTES) {
+                pps = null
+            } else if (ppsBodyLen > 0 && sps != null &&
+                !annexBNalBodyMatches(pps, data, ppsBodyStart, ppsBodyLen)
+            ) {
+                pps = makeAnnexBNal(data, ppsBodyStart, ppsBodyLen)
+            }
+            return false
+        }
+        if (spsCount == 1 && spsMatches(lastEvaluatedSps, data, firstSpsBodyStart, firstSpsBodyLen)) {
+            if (ppsBodyLen > MAX_CACHED_CSD_BYTES) {
+                pps = null
+            } else if (ppsBodyLen > 0 && sps != null &&
+                !annexBNalBodyMatches(pps, data, ppsBodyStart, ppsBodyLen)
+            ) {
+                pps = makeAnnexBNal(data, ppsBodyStart, ppsBodyLen)
+            }
+            return false
+        }
+
+        // Changed SPS or multi-SPS access unit: evaluate EVERY SPS NAL in the leading prefix so a
+        // later Baseline SPS cannot mask an earlier B-frame or unparsed SPS.
+        var allSpsPlausible = true
+        var allSpsZeroReorder = true
+        var lastPlausibleWidth = 0
+        var lastPlausibleHeight = 0
+
+        current = findAnnexBStartCode(data, offset, limit)
+        while (current >= 0L) {
+            val nalStart = (current ushr 32).toInt()
+            val scLen = (current and 0xFFFFL).toInt()
+            val bodyStart = nalStart + scLen
+            if (bodyStart >= limit) break
+
+            val nalType = data[bodyStart].toInt() and 0x1F
+            if (nalType in 1..5) break
+
+            val next = findAnnexBStartCode(data, bodyStart, limit)
+            val nalEnd = if (next >= 0L) (next ushr 32).toInt() else limit
+            val bodyLen = nalEnd - bodyStart
+            if (nalType == 7 && bodyLen > 0) {
+                val parsed = if (bodyLen <= MAX_CACHED_CSD_BYTES) {
+                    ParameterSetInspector.parseH264Sps(data, bodyStart, bodyLen)
+                } else {
+                    null
+                }
+                val plausible = parsed != null && isPlausibleStreamSize(parsed.width, parsed.height)
+                if (!plausible) {
+                    allSpsPlausible = false
+                    allSpsZeroReorder = false
+                } else {
+                    lastPlausibleWidth = parsed.width
+                    lastPlausibleHeight = parsed.height
+                    if (!DecoderConfigLadder.isZeroReorderH264(parsed)) {
+                        allSpsZeroReorder = false
+                    }
+                }
+            }
+            current = next
+        }
+
+        streamZeroReorderH264 = allSpsZeroReorder
+        lastEvaluatedSps = if (spsCount == 1 && firstSpsBodyLen <= MAX_CACHED_CSD_BYTES) {
+            data.copyOfRange(firstSpsBodyStart, firstSpsBodyStart + firstSpsBodyLen)
+        } else {
+            null
+        }
+        val needsRebuild = codec != null && codecConfiguredWithMtkNoReorder && !allSpsZeroReorder
+        if (spsCount == 1 && allSpsPlausible && lastPlausibleWidth > 0) {
+            lastEvaluatedSpsWidth = lastPlausibleWidth
+            lastEvaluatedSpsHeight = lastPlausibleHeight
+            pendingSpsDimensions = codec != null && !needsRebuild
+        } else {
+            lastEvaluatedSpsWidth = 0
+            lastEvaluatedSpsHeight = 0
+            pendingSpsDimensions = false
+        }
+
+        if (spsCount == 1 && allSpsPlausible) {
+            sps = makeAnnexBNal(data, lastSpsBodyStart, lastSpsBodyLen)
+            // Never pair a new SPS with a stale or oversized PPS.
+            pps = if (ppsBodyLen in 1..MAX_CACHED_CSD_BYTES) {
+                makeAnnexBNal(data, ppsBodyStart, ppsBodyLen)
+            } else {
+                null
+            }
+            codecConfigured = true
+        } else {
+            // Unparsed, oversized, or multi-SPS: drop stale csd-0/csd-1 so they can never be
+            // paired with a newer PPS or fed on a later rebuild; the access unit supplies its
+            // parameter sets in-band.
+            sps = null
+            pps = null
+        }
+
+        if (needsRebuild) {
+            AppLog.w(
+                "VideoDecoder: H.264 SPS no longer guarantees zero-reorder - rebuilding decoder " +
+                    "without ${DecoderConfigLadder.MTK_NO_REORDER}"
+            )
+            stop("restart: sps_reorder_changed")
+            // outputThread is now joined, so mWidth/mHeight can be updated without racing
+            // handleOutputFormatChange.
+            if (allSpsPlausible && lastPlausibleWidth > 0) {
+                applyStreamDimensions(lastPlausibleWidth, lastPlausibleHeight, CodecType.H264)
+            }
+            pendingSpsDimensions = false
+            return true
+        }
+
+        if (codec == null && allSpsPlausible && lastPlausibleWidth > 0) {
+            applyStreamDimensions(lastPlausibleWidth, lastPlausibleHeight, CodecType.H264)
+            pendingSpsDimensions = false
+        }
+        return false
+    }
+
+    private fun isPlausibleStreamSize(width: Int, height: Int): Boolean =
+        width in MIN_PLAUSIBLE_DIMENSION..MAX_PLAUSIBLE_WIDTH &&
+            height in MIN_PLAUSIBLE_DIMENSION..MAX_PLAUSIBLE_HEIGHT
+
+    private fun spsMatches(cached: ByteArray?, data: ByteArray, offset: Int, length: Int): Boolean {
+        if (cached == null || length <= 0 || cached.size != length || offset < 0 || offset + length > data.size) {
+            return false
+        }
+        for (i in 0 until length) {
+            if (cached[i] != data[offset + i]) return false
+        }
+        return true
+    }
+
+    private fun applyParameterSet(nalData: ByteArray, headerLen: Int, type: CodecType): Boolean {
         val length = nalData.size - headerLen
         val summary: String?
         val parsedWidth: Int
         val parsedHeight: Int
+        val plausible: Boolean
         if (type == CodecType.H264) {
-            val parsed = ParameterSetInspector.parseH264Sps(nalData, headerLen, length)
+            val parsed = if (length in 1..MAX_CACHED_CSD_BYTES) {
+                ParameterSetInspector.parseH264Sps(nalData, headerLen, length)
+            } else {
+                null
+            }
+            val validParsed = parsed?.takeIf { isPlausibleStreamSize(it.width, it.height) }
+            plausible = validParsed != null
+            streamZeroReorderH264 = plausible && DecoderConfigLadder.isZeroReorderH264(validParsed)
+            lastEvaluatedSps = if (length in 1..MAX_CACHED_CSD_BYTES) {
+                nalData.copyOfRange(headerLen, nalData.size)
+            } else {
+                null
+            }
+            if (validParsed != null) {
+                lastEvaluatedSpsWidth = validParsed.width
+                lastEvaluatedSpsHeight = validParsed.height
+            } else {
+                lastEvaluatedSpsWidth = 0
+                lastEvaluatedSpsHeight = 0
+            }
+            pendingSpsDimensions = false
             summary = parsed?.toString()
             parsedWidth = parsed?.width ?: 0
             parsedHeight = parsed?.height ?: 0
         } else {
-            val parsed = ParameterSetInspector.parseHevcSps(nalData, headerLen, length)
+            val parsed = if (length in 1..MAX_CACHED_CSD_BYTES) {
+                ParameterSetInspector.parseHevcSps(nalData, headerLen, length)
+            } else {
+                null
+            }
+            plausible = parsed != null && isPlausibleStreamSize(parsed.width, parsed.height)
+            streamZeroReorderH264 = false
+            lastEvaluatedSps = null
+            lastEvaluatedSpsWidth = 0
+            lastEvaluatedSpsHeight = 0
             summary = parsed?.toString()
             parsedWidth = parsed?.width ?: 0
             parsedHeight = parsed?.height ?: 0
@@ -1328,13 +1667,15 @@ class VideoDecoder(
 
         applyStreamDimensions(parsedWidth, parsedHeight, type)
 
-        if (loggedParameterSet) return
-        loggedParameterSet = true
-        if (summary != null) {
-            AppLog.i("Stream SPS (${type.settingsValue}): $summary")
-        } else {
-            AppLog.w("Stream SPS (${type.settingsValue}): could not be parsed ($length bytes)")
+        if (!loggedParameterSet) {
+            loggedParameterSet = true
+            if (summary != null) {
+                AppLog.i("Stream SPS (${type.settingsValue}): $summary")
+            } else {
+                AppLog.w("Stream SPS (${type.settingsValue}): could not be parsed ($length bytes)")
+            }
         }
+        return plausible
     }
 
     /**
@@ -1371,28 +1712,63 @@ class VideoDecoder(
      * Extracts SPS/PPS/VPS data for the decoder configuration (CSD).
      */
     private fun scanAndApplyConfig(buffer: ByteArray, offset: Int, size: Int, type: CodecType) {
+        var h264SpsCount = 0
+        var h264AllZeroReorder = true
+        var h264AllPlausible = true
+        var h264VclSeen = false
         forEachNalUnit(buffer, offset, size) { nalData, headerLen ->
+            if (nalData.size <= headerLen) return@forEachNalUnit
+            val bodyLen = nalData.size - headerLen
             val nalFirstByte = nalData[headerLen].toInt()
             if (type == CodecType.H264) {
                 val nalType = nalFirstByte and 0x1F
+                if (nalType in 1..5) {
+                    h264VclSeen = true
+                    return@forEachNalUnit
+                }
+                if (h264VclSeen) return@forEachNalUnit
                 if (nalType == 7) { // SPS
-                    sps = nalData
-                    applyParameterSet(nalData, headerLen, CodecType.H264)
-                } else if (nalType == 8) pps = nalData // PPS
-
-                // H.264 requires at least SPS to start
-                if (sps != null) codecConfigured = true
+                    h264SpsCount++
+                    val plausible = applyParameterSet(nalData, headerLen, CodecType.H264)
+                    if (plausible && bodyLen <= MAX_CACHED_CSD_BYTES) {
+                        sps = nalData
+                        codecConfigured = true
+                    } else {
+                        h264AllPlausible = false
+                        sps = null
+                        pps = null
+                    }
+                    if (!streamZeroReorderH264) h264AllZeroReorder = false
+                } else if (nalType == 8) {
+                    pps = if (bodyLen <= MAX_CACHED_CSD_BYTES) nalData else null // PPS
+                }
             } else {
                 val nalType = (nalFirstByte and 0x7E) shr 1
-                if (nalType == 32) vps = nalData
-                else if (nalType == 33) {
-                    sps = nalData
+                if (nalType == 32) {
+                    vps = if (bodyLen <= MAX_CACHED_CSD_BYTES) nalData else null
+                } else if (nalType == 33) {
                     applyParameterSet(nalData, headerLen, CodecType.H265)
-                } else if (nalType == 34) pps = nalData
-
-                // H.265 requires VPS and SPS to start reliably
-                if (vps != null && sps != null) codecConfigured = true
+                    sps = if (bodyLen <= MAX_CACHED_CSD_BYTES) nalData else null
+                } else if (nalType == 34) {
+                    pps = if (bodyLen <= MAX_CACHED_CSD_BYTES) nalData else null
+                }
             }
+        }
+        if (type == CodecType.H265) {
+            // H.265 requires valid VPS and SPS to start reliably.
+            codecConfigured = vps != null && sps != null
+        } else if (type == CodecType.H264 && h264SpsCount > 1) {
+            streamZeroReorderH264 = h264AllZeroReorder
+            lastEvaluatedSps = null
+            lastEvaluatedSpsWidth = 0
+            lastEvaluatedSpsHeight = 0
+            pendingSpsDimensions = false
+            // Multi-SPS AU: omit partial csd-0/csd-1 so the in-band AU supplies all SPS/PPS sets.
+            sps = null
+            pps = null
+            if (!h264AllPlausible) codecConfigured = false
+        } else if (type == CodecType.H264 && sps == null) {
+            pps = null
         }
     }
 
@@ -1542,6 +1918,7 @@ class VideoDecoder(
                 advertisesLowLatencyFeature = decoderCapability?.lowLatency
                     ?: DecoderCapabilityReport.advertisesLowLatency(bestCodec, mimeType),
                 lowLatencyRequested = settings.debugVideoLowLatency,
+                mtkNoReorder = mimeType == CodecType.H264.mimeType && streamZeroReorderH264,
             )
 
             var started = false
@@ -1571,6 +1948,8 @@ class VideoDecoder(
                     codec?.configure(format, mSurface, null, 0)
                     try { codec?.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT) } catch (e: Exception) {}
                     codec?.start()
+                    codecConfiguredWithMtkNoReorder =
+                        tier.integerKeys.containsKey(DecoderConfigLadder.MTK_NO_REORDER)
                     started = true
                     if (attempt > 0) {
                         AppLog.w("Decoder accepted the format only with optionalKeys=${tier.label}")

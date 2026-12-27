@@ -21,9 +21,11 @@ package com.andrerinas.openheadunit.decoder
  * `vdec-lowlatency`, which MediaTek's fork of ACodec translates to
  * `OMX.MTK.index.param.video.LowLatencyDecode`, and which is the decoder in the 1 GB unit from #839.
  *
- * Nothing here decides *whether* to try the optional tiers; [VideoDecoder] gates that on a setting
- * which is off by default, because this project's rule is that no vendor key ships enabled without a
- * log from a device that accepted it. The ladder's tier log is how that log gets produced.
+ * Most vendor low-latency keys remain gated on [VideoDecoder]'s opt-in setting (off by default),
+ * because no vendor key ships enabled without a hardware log from a device that accepted it.
+ * [MTK_NO_REORDER] (`enableDecNoReorder`) is the first key proven on hardware (MG4 `mt2712_saic_eh32`,
+ * `OMX.MTK.VIDEO.DECODER.AVC`, API 28), so it runs automatically for zero-reorder H.264 streams on
+ * pre-API-30 MediaTek OMX decoders with [NO_OPTIONAL_KEYS] always preserved as the fallback rung.
  */
 object DecoderConfigLadder {
 
@@ -42,6 +44,17 @@ object DecoderConfigLadder {
      * all.
      */
     const val MTK_LOW_LATENCY = "vdec-lowlatency"
+
+    /**
+     * SAIC / MediaTek MT2712 Android 9 ACodec key (`libstagefright.so` `ACodec::configureCodec`
+     * checks `strncmp(name, "OMX.MTK.VIDEO.DECODER", 21) == 0` and integer `enableDecNoReorder == 1`,
+     * mapping it to `OMX.MTK.index.param.video.DecNoReorderMode`). Measured on MG4 (`mt2712_saic_eh32`,
+     * `OMX.MTK.VIDEO.DECODER.AVC`, H.264 Baseline `num_reorder_frames=0`) cutting decode latency from
+     * ~45 ms (1-frame reorder hold) down to ~5 ms.
+     */
+    const val MTK_NO_REORDER = "enableDecNoReorder"
+
+    private const val MTK_OMX_DECODER_PREFIX = "OMX.MTK.VIDEO.DECODER"
 
     const val AMLOGIC_LOW_LATENCY = "vendor.low-latency.enable"
     const val QUALCOMM_LOW_LATENCY = "vendor.qti-ext-dec-low-latency.enable"
@@ -75,29 +88,71 @@ object DecoderConfigLadder {
     }
 
     /**
+     * Whether [codecName] is a MediaTek OMX video decoder matching ACodec's
+     * `OMX.MTK.VIDEO.DECODER` prefix check for [MTK_NO_REORDER].
+     */
+    fun isMtkOmxVideoDecoder(codecName: String): Boolean =
+        codecName.startsWith(MTK_OMX_DECODER_PREFIX, ignoreCase = true)
+
+    /**
+     * Whether a parsed H.264 SPS guarantees output order equals decode order (no B-frame
+     * reordering), so disabling the decoder's reorder buffer via [MTK_NO_REORDER] cannot display
+     * frames out of order. Returns false when the SPS was not parsed.
+     */
+    fun isZeroReorderH264(sps: ParameterSetInspector.H264Sps?): Boolean {
+        if (sps == null) return false
+        val declaredReorder = sps.maxNumReorderFrames
+        if (declaredReorder != null) return declaredReorder == 0
+        return sps.profileIdc == H264_BASELINE_PROFILE || sps.picOrderCntType == 2
+    }
+
+    private const val H264_BASELINE_PROFILE = 66
+
+    /**
      * The rungs to try, richest first, always ending in [NO_OPTIONAL_KEYS].
      *
-     * [lowLatencyRequested] false returns the single empty rung, which is the shipped behaviour. When
-     * it is true, the official key is preferred wherever the component advertises `FEATURE_LowLatency`
-     * and the platform is new enough for the key to mean anything; otherwise the vendor spelling for
-     * that component is tried. The two are never combined - a component that understands the official
-     * key has no need of the older private one, and setting both only widens what a single rejection
-     * can take down.
+     * [lowLatencyRequested] false returns the single empty rung unless [mtkNoReorder] is true on a
+     * pre-API-30 MediaTek OMX video decoder, in which case [MTK_NO_REORDER] is tried first with
+     * [NO_OPTIONAL_KEYS] as fallback. When [lowLatencyRequested] is true, the official key is
+     * preferred wherever the component advertises `FEATURE_LowLatency` and the platform is new
+     * enough for the key to mean anything; otherwise the vendor spelling for that component is
+     * tried. The official key is never combined with vendor keys.
      */
     fun tiers(
         codecName: String,
         sdkInt: Int,
         advertisesLowLatencyFeature: Boolean,
         lowLatencyRequested: Boolean,
+        mtkNoReorder: Boolean = false,
     ): List<Tier> {
-        if (!lowLatencyRequested) return listOf(NO_OPTIONAL_KEYS)
+        val noReorderTier = if (mtkNoReorder && sdkInt < LOW_LATENCY_API && isMtkOmxVideoDecoder(codecName)) {
+            Tier("mtk-no-reorder", mapOf(MTK_NO_REORDER to 1))
+        } else {
+            null
+        }
+
+        if (!lowLatencyRequested) {
+            return if (noReorderTier != null) listOf(noReorderTier, NO_OPTIONAL_KEYS)
+            else listOf(NO_OPTIONAL_KEYS)
+        }
 
         if (sdkInt >= LOW_LATENCY_API && advertisesLowLatencyFeature) {
             return listOf(Tier("low-latency", mapOf(KEY_LOW_LATENCY to 1)), NO_OPTIONAL_KEYS)
         }
 
         val vendorKeys = vendorLowLatencyKeys(codecName)
-        if (vendorKeys.isEmpty()) return listOf(NO_OPTIONAL_KEYS)
+        if (vendorKeys.isEmpty()) {
+            return if (noReorderTier != null) listOf(noReorderTier, NO_OPTIONAL_KEYS)
+            else listOf(NO_OPTIONAL_KEYS)
+        }
+        if (noReorderTier != null) {
+            return listOf(
+                Tier("vendor+mtk-no-reorder", vendorKeys + noReorderTier.integerKeys),
+                Tier("vendor", vendorKeys),
+                noReorderTier,
+                NO_OPTIONAL_KEYS,
+            )
+        }
         return listOf(Tier("vendor", vendorKeys), NO_OPTIONAL_KEYS)
     }
 }
