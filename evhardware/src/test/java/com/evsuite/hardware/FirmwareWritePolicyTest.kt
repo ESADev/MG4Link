@@ -39,10 +39,12 @@ class FirmwareWritePolicyTest {
     }
 
     @Test
-    fun `only the SWI69 cluster cannot show a picture`() {
+    fun `only the SWI69 and SWI131 clusters cannot show a picture`() {
         val off = { version: String -> FirmwareInfo.clusterVideoOff(FirmwareInfo.generationOf(version), version) }
-        assertEquals(true, off("SWI69-29958-1100R45"))
+        for (version in listOf("SWI69-29958-1100R45", "SWI131-29958-1100R27", "SWI131-29958-1100R05",
+            "DBI131-test")) assertEquals(version, true, off(version))
         for (version in listOf("SWI173-29958-1100R08", "SWI86-29958-1100R14", "SWI68-29958-1300R67",
-            "DBI68-29558-1X00RXX-20250530", "SWI999-test")) assertEquals(version, false, off(version))
+            "DBI68-29558-1X00RXX-20250530", "SWI132-29958-1100R43", "SWI133-29176-1300R42",
+            "SWI165-29176-1100R11", "SWI999-test")) assertEquals(version, false, off(version))
     }
 }

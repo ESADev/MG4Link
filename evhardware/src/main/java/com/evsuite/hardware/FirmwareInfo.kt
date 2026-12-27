@@ -130,14 +130,16 @@ object FirmwareInfo {
 
     /**
      * Whether the head unit cannot show a picture on the instrument cluster: the MG4 Standard's
-     * SWI69, whose bootloader leaves the video link off. SWI173 shares its routing but shows the
+     * SWI69 (EU/UK) and the MG4 Excite's SWI131 (AU/NZ), whose bootloader/kernel leave the video
+     * link off and ship no cluster projection app. SWI173 shares SWI69's routing but shows the
      * map there (MG4Dash #158); SWI86 is not known, so nothing is hidden on it.
      */
     fun clusterVideoOff(): Boolean = clusterVideoOff(getGeneration(), getDetectedString())
 
     internal fun clusterVideoOff(generation: Gen, version: String?): Boolean =
-        generation == Gen.SWI69 && normalizeGenerationPrefix(version).orEmpty()
-            .let { !it.startsWith("SWI173") && !it.startsWith("SWI86") }
+        generation == Gen.SWI131 ||
+            (generation == Gen.SWI69 && normalizeGenerationPrefix(version).orEmpty()
+                .let { !it.startsWith("SWI173") && !it.startsWith("SWI86") })
 
     // ── Capability helpers ────────────────────────────────────────────────────
 

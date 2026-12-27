@@ -5,11 +5,11 @@ package com.andrerinas.openheadunit.aap
  * inactive MG4 dummy panel (`LVDS-1` `auo,g133han01`, 800x480 @ 30 Hz) that mirrors Display 0 in
  * software (`SurfaceFlinger` `MdpProcess`) when left empty.
  *
- * On SWI69 (`clusterVideoOff == true` and not manually forced), the bootloader disables the LVDS
- * video link to the instrument cluster, yet Android keeps Display 1 `ON` and empty, forcing
- * `surfaceflinger` to convert and downscale every 1080p Android Auto frame for nothing (~40-48 %
- * CPU). Showing a static black Presentation on Display 1 stops that mirroring without touching
- * Display 0 or MG4Dash's virtual tile.
+ * On SWI69 and SWI131 (`clusterVideoOff == true` and not manually forced), the bootloader/kernel
+ * disables the LVDS video link to the instrument cluster, yet Android keeps Display 1 `ON` and
+ * empty, forcing `surfaceflinger` to convert and downscale every 1080p Android Auto frame for
+ * nothing (~40-48 % CPU). Showing a static black Presentation on Display 1 stops that mirroring
+ * without touching Display 0 or MG4Dash's virtual tile.
  *
  * Strictly gated so cars with a working cluster video link (SWI68, SWI132, SWI173, SWI86, ...),
  * manually forced compatibility modes, virtual/Wi-Fi displays, or non-ON displays are never touched.
