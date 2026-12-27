@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="dset_phone_profiles">Réglages par téléphone</string>
-    <string name="dset_phone_profiles_summary">Chaque téléphone garde ses réglages d\'écran, son Android Auto sans fil et son démarrage avec la voiture : choisissez le téléphone en haut de Connexion, d\'Écran et de Google Maps. Le son et le Wi-Fi de la voiture restent communs.</string>
+    <string name="dset_phone_profiles_summary">Chaque téléphone garde ses réglages d\'écran, ses marges de recharge, sa carte supplémentaire, son Android Auto sans fil et son démarrage avec la voiture : choisissez le téléphone en haut de Connexion, d\'Écran, de Google Maps et de Navigation. Le son et le Wi-Fi de la voiture restent communs.</string>
     <string name="dset_settings_of">Réglages de</string>
     <string name="dset_settings_of_connection_summary">La section Connexion est propre au téléphone choisi ici. Le reste de la page vaut pour tous les téléphones.</string>
     <string name="dset_settings_of_display_summary">Toute cette page est propre au téléphone choisi ici, et revient quand il se connecte.</string>
@@ -12,5 +12,6 @@
     <string name="dset_take_screen">Afficher Android Auto à la connexion</string>
     <string name="dhome_phones_usb_only">Ces téléphones sont réglés en USB seulement : Réglages, Connexion.</string>
     <string name="dset_take_screen_summary">Non : Android Auto se connecte en arrière-plan, sans prendre l\'écran, et apparaît comme source Android Auto dans les autres launchers. Oui : il prend l\'écran.</string>
-    <string name="dset_settings_of_maps_summary">Les marges de recharge et la carte supplémentaire sont propres au téléphone choisi ici, et reviennent quand il se connecte. Le reste de la page vaut pour tous les téléphones.</string>
+    <string name="dset_settings_of_maps_summary">Les marges de recharge sont propres au téléphone choisi ici, et reviennent quand il se connecte. Le reste de la page vaut pour tous les téléphones.</string>
+    <string name="dset_settings_of_navigation_summary">La carte supplémentaire et les réglages du combiné sont propres au téléphone choisi ici, et reviennent quand il se connecte. Le reste de la page vaut pour tous les téléphones.</string>
 </resources>

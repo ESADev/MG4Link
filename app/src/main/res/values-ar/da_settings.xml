@@ -4,6 +4,7 @@
     <string name="dset_tab_display">الشاشة</string>
     <string name="dset_tab_sound">الصوت</string>
     <string name="dset_tab_car">السيارة</string>
+    <string name="dset_tab_navigation">الملاحة</string>
     <string name="dset_tab_about">حول</string>
     <string name="dset_yes">نعم</string>
     <string name="dset_no">لا</string>

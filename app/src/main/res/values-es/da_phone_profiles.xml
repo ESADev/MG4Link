@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="dset_phone_profiles">Ajustes por teléfono</string>
-    <string name="dset_phone_profiles_summary">Cada teléfono guarda sus propios ajustes de pantalla, su Android Auto inalámbrico e Iniciar con el coche: elija el teléfono arriba en Conexión, Pantalla y Google Maps. El sonido y el Wi-Fi del coche siguen siendo comunes.</string>
+    <string name="dset_phone_profiles_summary">Cada teléfono guarda sus propios ajustes de pantalla, márgenes de carga, mapa adicional, Android Auto inalámbrico e Iniciar con el coche: elija el teléfono arriba en Conexión, Pantalla, Google Maps y Navegación. El sonido y el Wi-Fi del coche siguen siendo comunes.</string>
     <string name="dhome_phones_usb_only">Estos teléfonos están configurados solo por USB: Ajustes, Conexión.</string>
     <string name="dset_other_phones">Otros teléfonos</string>
     <string name="dset_other_phones_summary">Otros teléfonos son los que aún no tienen ajustes propios: un teléfono que se conecta por primera vez parte de estos.</string>
@@ -12,5 +12,6 @@
     <string name="dset_settings_of_display_summary">Toda esta página pertenece al teléfono elegido aquí, y vuelve cuando se conecta.</string>
     <string name="dset_take_screen">Mostrar Android Auto al conectar</string>
     <string name="dset_take_screen_summary">No: Android Auto se conecta en segundo plano, sin ocupar la pantalla, y aparece como fuente Android Auto en otros launchers. Sí: ocupa la pantalla.</string>
-    <string name="dset_settings_of_maps_summary">Los márgenes de carga y el mapa adicional pertenecen al teléfono elegido aquí y vuelven cuando se conecta. El resto de la página es igual para todos los teléfonos.</string>
+    <string name="dset_settings_of_maps_summary">Los márgenes de carga pertenecen al teléfono elegido aquí y vuelven cuando se conecta. El resto de la página es igual para todos los teléfonos.</string>
+    <string name="dset_settings_of_navigation_summary">El mapa adicional y los ajustes del cuadro pertenecen al teléfono elegido aquí y vuelven cuando se conecta. El resto de la página es igual para todos los teléfonos.</string>
 </resources>

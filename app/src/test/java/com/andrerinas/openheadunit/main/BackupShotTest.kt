@@ -102,7 +102,7 @@ class BackupShotTest {
     }
 
     private fun aboutTab(): DaSettingsActivity {
-        val activity = Robolectric.buildActivity(DaSettingsActivity::class.java, DaSettingsActivity.intent(app, 5))
+        val activity = Robolectric.buildActivity(DaSettingsActivity::class.java, DaSettingsActivity.intent(app, DaSettingsActivity.TAB_ABOUT))
             .setup().also { controller = it }.get()
         shadowOf(Looper.getMainLooper()).idle()
         return activity

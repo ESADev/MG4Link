@@ -56,29 +56,37 @@ class LearningShotTest {
         return out
     }
 
-    private fun mapsTab(prepare: (Settings) -> Unit): DaSettingsActivity {
+    private fun openTab(tab: Int, clearData: Boolean = true, prepare: (Settings) -> Unit): DaSettingsActivity {
+        controller?.pause()?.stop()?.destroy()
+        controller = null
         com.andrerinas.openheadunit.utils.PhoneProfiles.sessionEnded(app)
-        app.getSharedPreferences(Settings.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
-        app.getSharedPreferences("phone_profiles", Context.MODE_PRIVATE).edit().clear().commit()
-        File(app.filesDir, "consumption").deleteRecursively()
-        ConsumptionLearning.forget()
-        com.andrerinas.openheadunit.vehicle.OwnLearning.forget()
+        if (clearData) {
+            app.getSharedPreferences(Settings.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+            app.getSharedPreferences("phone_profiles", Context.MODE_PRIVATE).edit().clear().commit()
+            File(app.filesDir, "consumption").deleteRecursively()
+            ConsumptionLearning.forget()
+            com.andrerinas.openheadunit.vehicle.OwnLearning.forget()
+        }
         prepare(Settings(app))
-        val activity = Robolectric.buildActivity(DaSettingsActivity::class.java, DaSettingsActivity.intent(app, 4))
+        val activity = Robolectric.buildActivity(DaSettingsActivity::class.java, DaSettingsActivity.intent(app, tab))
             .setup().also { controller = it }.get()
         shadowOf(Looper.getMainLooper()).idle()
-        activity.findViewById<View>(R.id.settings_advanced).performClick()
+        val sw = activity.findViewById<com.google.android.material.materialswitch.MaterialSwitch>(R.id.settings_advanced_switch)
+        if (!sw.isChecked) activity.findViewById<View>(R.id.settings_advanced).performClick()
         shadowOf(Looper.getMainLooper()).idle()
         return activity
     }
+
+    private fun mapsTab(prepare: (Settings) -> Unit): DaSettingsActivity =
+        openTab(DaSettingsActivity.TAB_MAPS, prepare = prepare)
 
     private fun titles(activity: DaSettingsActivity): List<String> =
         all(activity.findViewById(R.id.settings_list)).filterIsInstance<TextView>().filter { it.id == R.id.row_title }.map { it.text.toString() }
 
     /** The screen scrolled to the learning's section, [below] further down, drawn. */
-    private fun shot(activity: DaSettingsActivity, name: String, below: Int = 0) {
+    private fun shot(activity: DaSettingsActivity, name: String, sectionRes: Int = R.string.learn_section_maps, below: Int = 0) {
         val list = activity.findViewById<ViewGroup>(R.id.settings_list)
-        val section = activity.getString(R.string.learn_section_maps)
+        val section = activity.getString(sectionRes)
         val header = all(list).filterIsInstance<TextView>().first { it.text.toString() == section }
         val root = activity.window.decorView
         repeat(2) {
@@ -100,17 +108,24 @@ class LearningShotTest {
     }
 
     @Test fun learningOff() {
-        val activity = mapsTab {
+        val mapsActivity = mapsTab {
             it.consumptionLearning = false
             it.otherAppsLearning = false
         }
-        // Off: the switches alone.
-        val names = titles(activity)
-        assertTrue(activity.getString(R.string.learn_option) in names)
-        assertTrue(activity.getString(R.string.learn_other_option) in names)
-        assertTrue(activity.getString(R.string.learn_margin) !in names)
-        assertTrue(activity.getString(R.string.learn_state) !in names)
-        shot(activity, "learning_off.png")
+        // Off: the Google Maps switch alone in the Google Maps tab.
+        val mapsNames = titles(mapsActivity)
+        assertTrue(mapsActivity.getString(R.string.learn_option) in mapsNames)
+        assertTrue(mapsActivity.getString(R.string.learn_other_option) !in mapsNames)
+        assertTrue(mapsActivity.getString(R.string.learn_margin) !in mapsNames)
+        assertTrue(mapsActivity.getString(R.string.learn_state) !in mapsNames)
+        shot(mapsActivity, "learning_off.png")
+
+        val navActivity = openTab(DaSettingsActivity.TAB_NAVIGATION, clearData = false) {}
+        val navNames = titles(navActivity)
+        assertTrue(navActivity.getString(R.string.learn_other_option) in navNames)
+        assertTrue(navActivity.getString(R.string.learn_option) !in navNames)
+        assertTrue(navActivity.getString(R.string.learn_margin) !in navNames)
+        assertTrue(navActivity.getString(R.string.learn_state) !in navNames)
     }
 
     /** The screen as it is, dimmed, with [dialog] over it in the middle, as the car shows a popup. */
@@ -171,33 +186,40 @@ class LearningShotTest {
     }
 
     @Test fun twoLearnings() {
-        val activity = mapsTab { learnTrips(it) }
+        val mapsActivity = mapsTab { learnTrips(it) }
         assertEquals(12, ConsumptionLearning.snapshot(app).learned)
         assertEquals(7, com.andrerinas.openheadunit.vehicle.OwnLearning.snapshot(app).learned)
-        val names = titles(activity)
-        for (title in listOf(R.string.learn_option, R.string.learn_margin, R.string.learn_other_option))
-            assertTrue(activity.getString(title), activity.getString(title) in names)
+        val mapsNames = titles(mapsActivity)
+        for (title in listOf(R.string.learn_option, R.string.learn_margin))
+            assertTrue(mapsActivity.getString(title), mapsActivity.getString(title) in mapsNames)
+        assertTrue(mapsActivity.getString(R.string.learn_other_option) !in mapsNames)
         // The figures are in the popups, not in the settings.
-        assertTrue(activity.getString(R.string.learn_rolling) !in names)
-        shot(activity, "learning_two.png")
-        shot(activity, "learning_two_2.png", below = 400)
-        details(activity, R.string.learn_section_maps).performClick()
+        assertTrue(mapsActivity.getString(R.string.learn_rolling) !in mapsNames)
+        shot(mapsActivity, "learning_two.png")
+        details(mapsActivity, R.string.learn_section_maps).performClick()
         shadowOf(Looper.getMainLooper()).idle()
-        popupShot(activity, activity.lastPopup!!, "learning_two_maps.png")
-        fitsWhole(activity.lastPopup!!)
-        activity.lastPopup!!.dismiss()
-        details(activity, R.string.learn_section_other).performClick()
+        popupShot(mapsActivity, mapsActivity.lastPopup!!, "learning_two_maps.png")
+        fitsWhole(mapsActivity.lastPopup!!)
+        mapsActivity.lastPopup!!.dismiss()
+
+        val navActivity = openTab(DaSettingsActivity.TAB_NAVIGATION, clearData = false) {}
+        val navNames = titles(navActivity)
+        for (title in listOf(R.string.learn_other_option, R.string.learn_margin))
+            assertTrue(navActivity.getString(title), navActivity.getString(title) in navNames)
+        assertTrue(navActivity.getString(R.string.learn_option) !in navNames)
+        shot(navActivity, "learning_two_2.png", sectionRes = R.string.learn_section_other)
+        details(navActivity, R.string.learn_section_other).performClick()
         shadowOf(Looper.getMainLooper()).idle()
-        popupShot(activity, activity.lastPopup!!, "learning_two_other.png")
-        fitsWhole(activity.lastPopup!!)
+        popupShot(navActivity, navActivity.lastPopup!!, "learning_two_other.png")
+        fitsWhole(navActivity.lastPopup!!)
         // The speed mix's sheet, from its row: to read, nothing to change.
-        val popup = activity.lastPopup!!
+        val popup = navActivity.lastPopup!!
         all(popup.window!!.decorView as ViewGroup).filterIsInstance<TextView>()
-            .first { it.text.toString().startsWith(activity.getString(R.string.learn_details)) }.performClick()
+            .first { it.text.toString().startsWith(navActivity.getString(R.string.learn_details)) }.performClick()
         shadowOf(Looper.getMainLooper()).idle()
         val sheet = org.robolectric.shadows.ShadowDialog.getLatestDialog()
         assertTrue(sheet !== popup)
-        popupShot(activity, sheet, "learning_two_mix.png", width = 1250)
+        popupShot(navActivity, sheet, "learning_two_mix.png", width = 1250)
         // Lines as far apart as their size wants: Material's line height made them overlap.
         sheet.findViewById<TextView>(android.R.id.message)!!.let { assertTrue("${it.lineHeight}", it.lineHeight >= it.textSize * 1.2f) }
         sheet.dismiss()

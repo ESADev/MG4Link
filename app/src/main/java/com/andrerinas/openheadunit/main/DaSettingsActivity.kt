@@ -57,6 +57,7 @@ class DaSettingsActivity : BaseActivity() {
         SOUND(R.string.dset_tab_sound, R.drawable.ic_volume),
         CAR(R.string.dset_tab_car, R.drawable.ic_directions_car),
         MAPS(R.string.dset_section_maps, R.drawable.ic_map),
+        NAVIGATION(R.string.dset_tab_navigation, R.drawable.ic_da_navigation),
         ABOUT(R.string.dset_tab_about, R.drawable.ic_da_about),
     }
 
@@ -90,7 +91,8 @@ class DaSettingsActivity : BaseActivity() {
             showTab(selectedTab)
         }
         findViewById<View>(R.id.settings_advanced).setOnClickListener { advancedSwitch.toggle() }
-        selectedTab = savedInstanceState?.getInt(KEY_TAB) ?: intent.getIntExtra(EXTRA_TAB, lastTab)
+        selectedTab = (savedInstanceState?.getInt(KEY_TAB) ?: intent.getIntExtra(EXTRA_TAB, lastTab))
+            .coerceIn(0, Tab.values().lastIndex)
         ota = OtaController(this).also { controller ->
             controller.setStateListener { status ->
                 otaStatus = status
@@ -142,6 +144,7 @@ class DaSettingsActivity : BaseActivity() {
             Tab.SOUND -> soundTab()
             Tab.CAR -> carTab()
             Tab.MAPS -> mapsTab()
+            Tab.NAVIGATION -> navigationTab()
             Tab.ABOUT -> aboutTab()
         }
         dropEmptySections()
@@ -719,10 +722,10 @@ class DaSettingsActivity : BaseActivity() {
         }
     }
 
-    /** Everything about Google Maps in one place: what it is sent, its charging stops, the extra map. */
+    /** Google Maps EV settings only: range, charging margins, trip recording, preheat, and Maps learning. */
     private fun mapsTab() {
         val advanced = settings.showAdvancedSettings
-        // The charging margins and the extra map are the chosen phone's own settings (#90).
+        // The charging margins are the chosen phone's own settings (#90).
         val phone = if (editingLivePhone()) settings else editedSettings()
         if (settings.phoneProfiles) phonePicker(R.string.dset_settings_of_maps_summary)
         section(R.string.dset_section_maps_battery)
@@ -769,12 +772,22 @@ class DaSettingsActivity : BaseActivity() {
                     value(getString(R.string.dset_minutes, settings.batteryPreheatMinutes)) { pickPreheatLead() })
             }
         }
-        if (advanced && settings.batteryForGoogleMaps) learningSection()
+        if (advanced && settings.batteryForGoogleMaps) mapsLearningSection()
+    }
+
+    /** Navigation displays and other-app consumption learning (extra map, cluster, OwnLearning). */
+    private fun navigationTab() {
+        val advanced = settings.showAdvancedSettings
+        // The extra map and cluster settings are the chosen phone's own (#90).
+        val phone = if (editingLivePhone()) settings else editedSettings()
         val clusterPicture = clusterCanShowPicture()
         // The extra map (#77) and, when on, where it shows and how. It shows on the cluster (not the
         // Standard's, SWI69) or in the tile another app lends (ProjectionTileService), MG4 Dash's or any
         // other's; with neither, nothing to set.
         val tile = cachedTileLenderInstalled
+        if (settings.phoneProfiles && (clusterPicture || tile)) {
+            phonePicker(R.string.dset_settings_of_navigation_summary)
+        }
         val cluster = phone.mapTarget == Settings.MAP_TARGET_CLUSTER
         val targetPossible = if (cluster) clusterPicture else tile
         if (clusterPicture || tile) {
@@ -840,17 +853,13 @@ class DaSettingsActivity : BaseActivity() {
                 phoneAppliesOnReconnect()
             })
         }
+        if (advanced && settings.batteryForGoogleMaps) otherAppsLearningSection()
+        if (list.childCount == 0) note(R.string.dset_navigation_empty)
     }
 
-    /**
-     * The two consumption learnings, each in a section of its own (#114): the one for Google Maps
-     * (vehicle/ConsumptionLearning) and the one for the other apps (vehicle/OwnLearning), whose
-     * figure is MG4Link's own. Each with its switch, one line of where it stands, and its figures
-     * and actions in a popup ([showMapsLearning], [showOtherLearning]).
-     */
-    private fun learningSection() {
+    /** Consumption learning for Google Maps (vehicle/ConsumptionLearning) (#114). */
+    private fun mapsLearningSection() {
         val learning = com.andrerinas.openheadunit.vehicle.ConsumptionLearning
-        val own = com.andrerinas.openheadunit.vehicle.OwnLearning
         section(R.string.learn_section_maps)
         row(R.string.learn_option, R.string.learn_option_summary, yesNo(settings.consumptionLearning) {
             settings.consumptionLearning = it
@@ -864,6 +873,11 @@ class DaSettingsActivity : BaseActivity() {
             row(R.string.learn_margin, R.string.learn_margin_summary,
                 value(getString(R.string.learn_percent, settings.consumptionMarginPercent)) { pickLearningMargin(other = false) })
         }
+    }
+
+    /** Consumption learning for other navigation apps such as Waze or ABRP (vehicle/OwnLearning) (#114). */
+    private fun otherAppsLearningSection() {
+        val own = com.andrerinas.openheadunit.vehicle.OwnLearning
         section(R.string.learn_section_other)
         row(R.string.learn_other_option, R.string.learn_other_option_summary, yesNo(settings.otherAppsLearning) {
             settings.otherAppsLearning = it
@@ -2150,6 +2164,13 @@ class DaSettingsActivity : BaseActivity() {
         @Volatile var reconnectNeeded = false
 
         const val EXTRA_TAB = "tab"
+        const val TAB_CONNECTION = 0
+        const val TAB_DISPLAY = 1
+        const val TAB_SOUND = 2
+        const val TAB_CAR = 3
+        const val TAB_MAPS = 4
+        const val TAB_NAVIGATION = 5
+        const val TAB_ABOUT = 6
         private const val KEY_TAB = "tab"
         private const val DPI_SMALL = 200
         private const val DPI_AUTO = 0

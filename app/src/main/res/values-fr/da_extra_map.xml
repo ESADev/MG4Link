@@ -25,4 +25,5 @@
     </plurals>
     <string name="dset_cluster_edge_fade">Bords en fondu sur le combiné</string>
     <string name="dset_cluster_edge_fade_summary">La carte supplémentaire et le guidage avancé se fondent dans le fond du combiné. Désactivé : un bord net aux coins arrondis, comme la carte principale.</string>
+    <string name="dset_navigation_empty">Aucune carte combiné ni application de tuile n\'est disponible sur cette voiture. L\'apprentissage de consommation pour les autres applis apparaît ici quand les options avancées et l\'autonomie Google Maps sont activées.</string>
 </resources>

@@ -24,4 +24,5 @@
     </plurals>
     <string name="dset_cluster_edge_fade">仪表盘边缘渐隐</string>
     <string name="dset_cluster_edge_fade_summary">附加地图和高级导航的边缘渐隐到仪表盘背景中。关闭：与主地图一样的清晰边缘和圆角。</string>
+    <string name="dset_navigation_empty">此车辆没有可用的仪表盘地图或桌面磁贴应用。开启高级选项和 Google 地图续航显示后，其他应用的能耗学习会显示在这里。</string>
 </resources>

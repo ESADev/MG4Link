@@ -4,6 +4,7 @@
     <string name="dset_tab_display">Écran</string>
     <string name="dset_tab_sound">Son</string>
     <string name="dset_tab_car">Voiture</string>
+    <string name="dset_tab_navigation">Navigation</string>
     <string name="dset_tab_about">À propos</string>
     <string name="dset_yes">Oui</string>
     <string name="dset_no">Non</string>

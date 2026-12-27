@@ -4,6 +4,7 @@
     <string name="dset_tab_display">显示</string>
     <string name="dset_tab_sound">声音</string>
     <string name="dset_tab_car">车辆</string>
+    <string name="dset_tab_navigation">导航</string>
     <string name="dset_tab_about">关于</string>
     <string name="dset_yes">是</string>
     <string name="dset_no">否</string>

@@ -39,14 +39,14 @@ class ExtraMapSettingsTest {
         controller = null
     }
 
-    /** The Google Maps tab with its advanced options open, after [prepare] set the settings. */
-    private fun mapsTab(prepare: (Settings) -> Unit): DaSettingsActivity {
+    /** Opens [tab] with its advanced options on, after [prepare] set the settings. */
+    private fun openTab(tab: Int, prepare: (Settings) -> Unit): DaSettingsActivity {
         // No phone session left over from another test: the settings shown are the car's.
         com.andrerinas.openheadunit.utils.PhoneProfiles.sessionEnded(app)
         app.getSharedPreferences(Settings.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
         app.getSharedPreferences("phone_profiles", Context.MODE_PRIVATE).edit().clear().commit()
         prepare(Settings(app))
-        val activity = Robolectric.buildActivity(DaSettingsActivity::class.java, DaSettingsActivity.intent(app, 4))
+        val activity = Robolectric.buildActivity(DaSettingsActivity::class.java, DaSettingsActivity.intent(app, tab))
             .setup().also { controller = it }.get()
         shadowOf(Looper.getMainLooper()).idle()
         // The switch under the tabs shows the advanced options on every page.
@@ -54,6 +54,10 @@ class ExtraMapSettingsTest {
         shadowOf(Looper.getMainLooper()).idle()
         return activity
     }
+
+    /** The Navigation tab with its advanced options open, after [prepare] set the settings. */
+    private fun mapsTab(prepare: (Settings) -> Unit): DaSettingsActivity =
+        openTab(DaSettingsActivity.TAB_NAVIGATION, prepare)
 
     /** The value shown by the row titled [title], or null when the row is not shown. */
     private fun value(activity: DaSettingsActivity, title: Int): TextView? {
@@ -122,5 +126,75 @@ class ExtraMapSettingsTest {
         assertEquals(140, com.andrerinas.openheadunit.utils.PhoneProfiles
             .settingsOf(app, com.andrerinas.openheadunit.utils.PhoneProfiles.OTHERS).clusterMapDpi)
         assertEquals("140 dpi  ›", value(activity, R.string.dset_cluster_map_size)!!.text.toString())
+    }
+    private fun rowTitles(activity: DaSettingsActivity): List<String> =
+        all(activity.findViewById(R.id.settings_list)).filterIsInstance<TextView>()
+            .filter { it.id == R.id.row_title }.map { it.text.toString() }
+
+    @Test fun `all seven tabs and the advanced switch fit inside 720px without overlap`() {
+        val activity = openTab(DaSettingsActivity.TAB_MAPS) {}
+        val root = activity.window.decorView
+        repeat(2) {
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(1920, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY),
+            )
+            root.layout(0, 0, 1920, 720)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        val tabBox = activity.findViewById<ViewGroup>(R.id.settings_tabs)
+        val advanced = activity.findViewById<View>(R.id.settings_advanced)
+        assertEquals(7, tabBox.childCount)
+        val tabBoxLoc = IntArray(2).also { tabBox.getLocationInWindow(it) }
+        val advLoc = IntArray(2).also { advanced.getLocationInWindow(it) }
+        var prevBottom = -1
+        for (i in 0 until tabBox.childCount) {
+            val child = tabBox.getChildAt(i)
+            val top = tabBoxLoc[1] + child.top
+            val bottom = tabBoxLoc[1] + child.bottom
+            org.junit.Assert.assertTrue("tab $i clipped top=$top", top >= 0)
+            org.junit.Assert.assertTrue("tab $i overlaps previous ($top < $prevBottom)", top >= prevBottom)
+            org.junit.Assert.assertTrue("tab $i bottom=$bottom > 720", bottom <= 720)
+            prevBottom = bottom
+        }
+        org.junit.Assert.assertTrue("tabs bottom=$prevBottom overlaps advanced top=${advLoc[1]}", prevBottom <= advLoc[1])
+        org.junit.Assert.assertTrue("advanced bottom=${advLoc[1] + advanced.height} > 720", advLoc[1] + advanced.height <= 720)
+    }
+
+    @Test fun `Google Maps and Navigation tabs cleanly separate EV settings from displays and other-app learning`() {
+        val mapsActivity = openTab(DaSettingsActivity.TAB_MAPS) {
+            it.batteryForGoogleMaps = true
+            it.extraMap = true
+            it.mapTarget = Settings.MAP_TARGET_CLUSTER
+        }
+        val mapsTitles = rowTitles(mapsActivity)
+        org.junit.Assert.assertTrue(mapsActivity.getString(R.string.dset_maps_range) in mapsTitles)
+        org.junit.Assert.assertTrue(mapsActivity.getString(R.string.dset_min_charger_arrival) in mapsTitles)
+        org.junit.Assert.assertTrue(mapsActivity.getString(R.string.dset_destination_arrival) in mapsTitles)
+        org.junit.Assert.assertTrue(mapsActivity.getString(R.string.trip_option) in mapsTitles)
+        org.junit.Assert.assertTrue(mapsActivity.getString(R.string.learn_option) in mapsTitles)
+        org.junit.Assert.assertFalse(mapsActivity.getString(R.string.dset_extra_map) in mapsTitles)
+        org.junit.Assert.assertFalse(mapsActivity.getString(R.string.dset_cluster_map_size) in mapsTitles)
+        org.junit.Assert.assertFalse(mapsActivity.getString(R.string.dset_cluster_guidance) in mapsTitles)
+        org.junit.Assert.assertFalse(mapsActivity.getString(R.string.learn_other_option) in mapsTitles)
+        controller?.pause()?.stop()?.destroy()
+        controller = null
+
+        val navActivity = openTab(DaSettingsActivity.TAB_NAVIGATION) {
+            it.batteryForGoogleMaps = true
+            it.extraMap = true
+            it.mapTarget = Settings.MAP_TARGET_CLUSTER
+        }
+        val navTitles = rowTitles(navActivity)
+        org.junit.Assert.assertTrue(navActivity.getString(R.string.dset_extra_map) in navTitles)
+        org.junit.Assert.assertTrue(navActivity.getString(R.string.dset_cluster_map_size) in navTitles)
+        org.junit.Assert.assertTrue(navActivity.getString(R.string.dset_cluster_guidance) in navTitles)
+        org.junit.Assert.assertTrue(navActivity.getString(R.string.learn_other_option) in navTitles)
+        org.junit.Assert.assertFalse(navActivity.getString(R.string.dset_maps_range) in navTitles)
+        org.junit.Assert.assertFalse(navActivity.getString(R.string.dset_min_charger_arrival) in navTitles)
+        org.junit.Assert.assertFalse(navActivity.getString(R.string.dset_destination_arrival) in navTitles)
+        org.junit.Assert.assertFalse(navActivity.getString(R.string.trip_option) in navTitles)
+        org.junit.Assert.assertFalse(navActivity.getString(R.string.dset_preheat) in navTitles)
+        org.junit.Assert.assertFalse(navActivity.getString(R.string.learn_option) in navTitles)
     }
 }

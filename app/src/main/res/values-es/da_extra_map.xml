@@ -25,4 +25,5 @@
     </plurals>
     <string name="dset_cluster_edge_fade">Bordes difuminados en el cuadro</string>
     <string name="dset_cluster_edge_fade_summary">El mapa adicional y el guiado avanzado se funden con el fondo del cuadro. Desactivado: un borde nítido con esquinas redondeadas, como el mapa principal.</string>
+    <string name="dset_navigation_empty">No hay mapa en el cuadro ni ninguna aplicación de mosaico disponible en este coche. El aprendizaje de consumo para otras apps aparece aquí cuando Opciones avanzadas y Autonomía en Google Maps están activados.</string>
 </resources>

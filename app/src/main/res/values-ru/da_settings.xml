@@ -4,6 +4,7 @@
     <string name="dset_tab_display">Экран</string>
     <string name="dset_tab_sound">Звук</string>
     <string name="dset_tab_car">Автомобиль</string>
+    <string name="dset_tab_navigation">Навигация</string>
     <string name="dset_tab_about">О приложении</string>
     <string name="dset_yes">Да</string>
     <string name="dset_no">Нет</string>
