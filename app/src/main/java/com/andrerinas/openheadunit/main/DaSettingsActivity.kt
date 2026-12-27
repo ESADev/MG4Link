@@ -468,14 +468,20 @@ class DaSettingsActivity : BaseActivity() {
     }
 
     /** A list to pick one item from, its rows as large as the settings' own for the car's screen. */
-    private fun pickOne(title: Int, labels: List<String>, selected: Int, onPick: (Int) -> Unit) {
+    private fun pickOne(
+        title: Int,
+        labels: List<String>,
+        selected: Int,
+        columns: Int = 1,
+        onPick: (Int) -> Unit,
+    ) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), 0)
         }
         var dialog: androidx.appcompat.app.AlertDialog? = null
-        labels.forEachIndexed { i, label ->
-            box.addView(android.widget.RadioButton(this).apply {
+        fun makeRadio(i: Int, label: String): android.widget.RadioButton =
+            android.widget.RadioButton(this).apply {
                 text = label
                 textSize = 22f
                 minimumHeight = dp(72)
@@ -486,11 +492,33 @@ class DaSettingsActivity : BaseActivity() {
                     dialog?.dismiss()
                     onPick(i)
                 }
-            })
+            }
+        if (columns > 1) {
+            val rows = (labels.size + columns - 1) / columns
+            for (r in 0 until rows) {
+                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                for (c in 0 until columns) {
+                    val i = r * columns + c
+                    val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    if (i < labels.size) {
+                        row.addView(makeRadio(i, labels[i]), lp)
+                    } else {
+                        row.addView(android.view.View(this), lp)
+                    }
+                }
+                box.addView(row)
+            }
+        } else {
+            labels.forEachIndexed { i, label ->
+                box.addView(makeRadio(i, label))
+            }
         }
         dialog = MaterialAlertDialogBuilder(this, R.style.DarkAlertDialog)
             .setTitle(title)
-            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setView(android.widget.ScrollView(this).apply {
+                isScrollbarFadingEnabled = false
+                addView(box)
+            })
             .setNegativeButton(R.string.cancel, null)
             .showLarge()
     }
@@ -521,7 +549,7 @@ class DaSettingsActivity : BaseActivity() {
         val labels = densities.map {
             if (it == 120 || it == 160) getString(R.string.dset_dpi_standard, it) else getString(R.string.dset_dpi, it)
         }
-        pickOne(R.string.dset_cluster_map_size, labels, densities.indexOf(phone.extraMapDpi)) { which ->
+        pickOne(R.string.dset_cluster_map_size, labels, densities.indexOf(phone.extraMapDpi), columns = 2) { which ->
             if (cluster) phone.clusterMapDpi = densities[which] else phone.tileMapDpi = densities[which]
             phoneAppliesOnReconnect()
             showTab(selectedTab)
@@ -2156,10 +2184,14 @@ internal fun showFullScreen(dialog: android.app.Dialog) {
     val window = dialog.window
     window?.setFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
         android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+    @Suppress("DEPRECATION")
+    window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+    window?.let { SystemUI.applyWindow(it, Settings.FullscreenMode.IMMERSIVE) }
     dialog.show()
     window?.let {
         SystemUI.applyWindow(it, Settings.FullscreenMode.IMMERSIVE)
         it.clearFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        it.decorView.requestLayout()
     }
 }
 

@@ -39,6 +39,11 @@ class VideoDecoder(
     companion object {
         /** Longest the frames of an unpark wait for the view's new scale (#23). */
         private const val RESCALE_HOLD_MAX_MS = 300L
+        /**
+         * Longest to suppress decoded output before the first keyframe so MTK's hardware AVC
+         * decoder does not flash a zeroed YUV (solid green) buffer from a pre-IDR P-frame.
+         */
+        private const val PRE_KEYFRAME_SUPPRESS_MS = 3_000L
         private const val TIMEOUT_US = 10000L
         private const val MAX_RESTARTS_WITHOUT_FRAME = 3
 
@@ -2398,7 +2403,8 @@ class VideoDecoder(
         }
 
         var consecutiveErrors = 0
-        var lastOutputMs = SystemClock.elapsedRealtime()
+        val codecStartedAtMs = SystemClock.elapsedRealtime()
+        var lastOutputMs = codecStartedAtMs
 
         while (running) {
             val currentCodec = codec
@@ -2444,8 +2450,27 @@ class VideoDecoder(
                         }
                     }
 
+                    val renderIndex = readyIndices[readyCount - 1]
+                    val renderCodecPtsUs = readyPtsUs[readyCount - 1]
+                    // Some hardware decoders (e.g. OMX.MTK.VIDEO.DECODER.AVC with no-reorder) emit a
+                    // zeroed YUV buffer (solid green) when fed P-frames before the first IDR keyframe.
+                    // Drop decoded output without rendering until a keyframe arrives or the grace ends.
+                    val alreadyHasKeyframe = keyframeRepair.keyframeDecoded
+                    val repairedNow = keyframeRepair.onFrameRendered(renderCodecPtsUs)
+                    if (!alreadyHasKeyframe && !repairedNow &&
+                        SystemClock.elapsedRealtime() - codecStartedAtMs < PRE_KEYFRAME_SUPPRESS_MS
+                    ) {
+                        for (i in 0 until readyCount) {
+                            currentCodec.releaseOutputBuffer(readyIndices[i], false)
+                        }
+                        framesSkippedAtRender += readyCount
+                        lastOutputMs = SystemClock.elapsedRealtime()
+                        consecutiveErrors = 0
+                        continue
+                    }
+
                     var alsoRendered = 0
-                    val firstToRender = if (readyCount > 2) readyCount - 1 else 0
+                    val firstToRender = if (!alreadyHasKeyframe || readyCount > 2) readyCount - 1 else 0
                     for (i in 0 until firstToRender) {
                         currentCodec.releaseOutputBuffer(readyIndices[i], false)
                     }
@@ -2458,8 +2483,6 @@ class VideoDecoder(
                     // frame deep, which is the healthy case this is careful not to disturb.
                     framesRendered += alsoRendered
                     framesRenderedThisSession += alsoRendered
-                    val renderIndex = readyIndices[readyCount - 1]
-                    val renderCodecPtsUs = readyPtsUs[readyCount - 1]
 
                     if (!releaseFrame(currentCodec, renderIndex, lookupSourcePtsUs(renderCodecPtsUs))) continue
                     lastFrameRenderedMs = SystemClock.elapsedRealtime()
@@ -2469,11 +2492,7 @@ class VideoDecoder(
                     }
                     renderedThisSession = true
                     lastOutputMs = lastFrameRenderedMs
-                    // bufferInfo carries the last successful dequeue, which is renderIndex. The
-                    // frames released ahead of it in this pass decoded earlier and so have smaller
-                    // timestamps, and the ones the catch-up branch discarded decoded too - so this
-                    // one stamp answers for the whole pass either way.
-                    if (keyframeRepair.onFrameRendered(bufferInfo.presentationTimeUs)) {
+                    if (repairedNow) {
                         if (keyframeRepair.timestampsUnusable && !loggedUnusableOutputTimestamps) {
                             loggedUnusableOutputTimestamps = true
                             AppLog.w(

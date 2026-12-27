@@ -1109,6 +1109,24 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         }
     }
 
+    private fun showStartingOverlay() {
+        overlayState = OverlayState.STARTING
+        val overlay = findViewById<View>(R.id.loading_overlay) ?: return
+        if (settings.hudMirroring) {
+            overlay.scaleX = -1.0f
+        }
+        overlay.animate().cancel()
+        overlay.alpha = 1f
+        overlay.visibility = View.VISIBLE
+        overlay.bringToFront()
+        findViewById<TextView>(R.id.overlay_text)?.text = getString(R.string.android_auto_starting)
+        findViewById<TextView>(R.id.overlay_detail)?.visibility = View.GONE
+        findViewById<Button>(R.id.disconnect_button)?.visibility = View.GONE
+        setFirstFrameListener {
+            runOnUiThread { hideLoadingOverlay(overlay) }
+        }
+    }
+
     private fun hideLoadingOverlay(loadingOverlay: View?) {
         overlayState = OverlayState.HIDDEN
         AppLog.i("Hiding loading overlay after first video frame")
@@ -1503,6 +1521,9 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         // A surface arriving inside a cycle's own gap must not strand the pending gain.
         settleFocusCycle()
         if (!sameSurface) {
+            if (!unparked && videoDecoder.lastFrameRenderedMs == 0L && overlayState != OverlayState.RECONNECTING) {
+                showStartingOverlay()
+            }
             lastSurfaceSetMs = SystemClock.elapsedRealtime()
             warmRelaunchCycleSpent = false
             watchdogHandler.removeCallbacks(warmRelaunchCheckRunnable)
