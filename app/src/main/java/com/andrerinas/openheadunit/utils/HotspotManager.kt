@@ -157,18 +157,24 @@ object HotspotManager {
      *   station's channel, 2.4 GHz or a 5 GHz one it may not keep alone (phones could no longer see
      *   it once the station was off, with a 5 GHz home network on an SWI69).
      */
+    private fun isStationActive(wifi: WifiManager): Boolean =
+        wifi.isWifiEnabled || wifi.wifiState == WifiManager.WIFI_STATE_ENABLING
+
     private fun pauseStation(context: Context): Boolean {
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (!wifi.isWifiEnabled) return false
+        val wasActive = isStationActive(wifi)
+        if (!wasActive) return false
         val freq = try { wifi.connectionInfo?.frequency ?: -1 } catch (e: Exception) { -1 }
         AppLog.i("HotspotManager: car Wi-Fi station is on (frequency=$freq MHz), sharing the single radio with the AP - switching it off while wireless Android Auto is in use")
-        stationPrefs(context).edit().putBoolean(KEY_STATION_PAUSED, true).apply()
         @Suppress("DEPRECATION")
         val ok = try { wifi.setWifiEnabled(false) } catch (e: Exception) {
             AppLog.w("HotspotManager: could not switch the car Wi-Fi off: ${e.message}"); false
         }
+        if (OneRadioPolicy.shouldRecordStationPaused(wasActive, ok)) {
+            stationPrefs(context).edit().putBoolean(KEY_STATION_PAUSED, true).apply()
+        }
         val deadline = System.currentTimeMillis() + AP_STATE_TIMEOUT_MS
-        while (ok && wifi.isWifiEnabled && System.currentTimeMillis() < deadline) {
+        while (ok && isStationActive(wifi) && System.currentTimeMillis() < deadline) {
             try { Thread.sleep(200) } catch (e: InterruptedException) { break }
         }
         return ok
@@ -298,15 +304,17 @@ object HotspotManager {
     }
 
     /**
-     * Switches the car's Wi-Fi back on if [pauseStation] switched it off, or with [evenIfNotPaused]
-     * at a car start, whoever left it off: the car must be able to join its known networks.
+     * Switches the car's Wi-Fi back on if [pauseStation] switched it off.
+     * [evenIfNotPaused] is only for modes that require the Wi-Fi client (e.g. phone hotspot mode),
+     * not normal disconnects or car boots.
      */
     fun restorePausedStation(context: Context, evenIfNotPaused: Boolean = false) {
         val prefs = stationPrefs(context)
-        if (!prefs.getBoolean(KEY_STATION_PAUSED, false) && !evenIfNotPaused) return
+        val wasPaused = prefs.getBoolean(KEY_STATION_PAUSED, false)
+        if (!OneRadioPolicy.shouldRestoreStation(wasPaused, evenIfNotPaused)) return
         prefs.edit().putBoolean(KEY_STATION_PAUSED, false).apply()
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        if (wifi.isWifiEnabled) return
+        if (isStationActive(wifi)) return
         // One radio: the client only comes back once the access point is really down. A client
         // joining a 2.4 GHz network while the AP is still up drags the next AP onto 2.4 GHz.
         val deadline = System.currentTimeMillis() + AP_STATE_TIMEOUT_MS
@@ -315,7 +323,7 @@ object HotspotManager {
         }
         if (isApUp(context)) {
             AppLog.w("HotspotManager: the hotspot is still up after ${AP_STATE_TIMEOUT_MS} ms - leaving the car Wi-Fi off rather than both on the one radio")
-            prefs.edit().putBoolean(KEY_STATION_PAUSED, true).apply()
+            if (wasPaused) prefs.edit().putBoolean(KEY_STATION_PAUSED, true).apply()
             return
         }
         @Suppress("DEPRECATION")
@@ -333,7 +341,7 @@ object HotspotManager {
         val shared = sharedChannel(context)
         if (shared != null) {
             AppLog.i("HotspotManager: car hotspot connected while car Wi-Fi shares 5 GHz channel $shared - keeping both")
-        } else if (wifi.isWifiEnabled) {
+        } else if (isStationActive(wifi)) {
             AppLog.i("HotspotManager: car hotspot connected and car Wi-Fi is not on a shared 5 GHz channel - switching car Wi-Fi off to avoid audio dropouts")
             pauseStation(context)
         }
@@ -377,10 +385,10 @@ object HotspotManager {
             AppLog.i("HotspotManager: keeping the car Wi-Fi on (experimental option) - the hotspot opens on its channel $shared")
         } else if (keepStationWhileWaiting(context)) {
             AppLog.i("HotspotManager: keeping the car Wi-Fi on while waiting for either hotspot to connect")
-        } else if (wifi.isWifiEnabled) {
+        } else if (isStationActive(wifi)) {
             pauseStation(context)
         }
-        if (!keepClient && !OneRadioPolicy.mayStartAccessPoint(clientOn = wifi.isWifiEnabled)) {
+        if (!keepClient && !OneRadioPolicy.mayStartAccessPoint(clientOn = isStationActive(wifi))) {
             AppLog.w("HotspotManager: the car Wi-Fi client is still on after ${AP_STATE_TIMEOUT_MS} ms - not starting the hotspot, it would follow the client's band (2.4 GHz)")
             return false
         }

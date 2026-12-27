@@ -13,4 +13,12 @@ object OneRadioPolicy {
 
     /** The client may come back only once the access point is down. */
     fun mayStartClient(accessPointUp: Boolean): Boolean = !accessPointUp
+
+    /** Only remember that we paused the car's Wi-Fi client when it was on/enabling and disabling it succeeded. */
+    fun shouldRecordStationPaused(wasActive: Boolean, disableSucceeded: Boolean): Boolean =
+        wasActive && disableSucceeded
+
+    /** Restore the car's Wi-Fi client only if MG4Link paused it, unless a mode explicitly requires it (e.g. phone hotspot mode). */
+    fun shouldRestoreStation(pausedByUs: Boolean, forceRestore: Boolean): Boolean =
+        pausedByUs || forceRestore
 }

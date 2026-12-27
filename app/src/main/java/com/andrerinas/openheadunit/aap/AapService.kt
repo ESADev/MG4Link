@@ -961,9 +961,9 @@ class AapService : Service(), UsbReceiver.Listener {
         checkAlreadyConnectedUsb()
         if (SystemClock.elapsedRealtime() < PRESENT_USB_BOOT_WINDOW_MS) {
             takeOverPresentUsbPhone("boot")
-            // No phone by then: the car's Wi-Fi client is on, whoever left it off. A USB session has
-            // switched it on itself (UsbWifiClient).
-            scheduleStationRestore(evenIfNotPaused = true)
+            // No phone by then: restore the car's Wi-Fi client if MG4Link switched it off.
+            // A USB session has switched it on itself (UsbWifiClient).
+            scheduleStationRestore()
         }
     }
 
@@ -1532,7 +1532,7 @@ class AapService : Service(), UsbReceiver.Listener {
     }
 
     /** The car's Wi-Fi client comes back unless a session or a linked phone still needs the radio. */
-    private fun scheduleStationRestore(evenIfNotPaused: Boolean = false) {
+    private fun scheduleStationRestore() {
         stationRestoreJob?.cancel()
         stationRestoreJob = serviceScope.launch(Dispatchers.IO) {
             delay(settings.stationRestoreDelaySeconds * 1000L)
@@ -1544,7 +1544,7 @@ class AapService : Service(), UsbReceiver.Listener {
                     AppLog.i("AapService: no phone - switching the hotspot off before the car Wi-Fi comes back")
                     HotspotManager.setHotspotEnabled(this@AapService, false)
                 }
-                HotspotManager.restorePausedStation(this@AapService, evenIfNotPaused)
+                HotspotManager.restorePausedStation(this@AapService)
             }
         }
     }
@@ -1775,14 +1775,14 @@ class AapService : Service(), UsbReceiver.Listener {
                 softApCredentialsProvider?.stop()
                 when (action) {
                     HotspotExitAction.DISABLE -> if (wifiHandedBackOnExit) {
-                        // Decision (2026-11-10): the user said no to Android Auto, so the car's
-                        // Wi-Fi client comes back now. Taking the hotspot down also puts the phone
-                        // off it; it comes back up when the user asks for Android Auto again.
-                        AppLog.i("AapService: CommManager teardown complete. User exit - switching the hotspot off and the car Wi-Fi back on now.")
+                        // Decision (2026-11-10, refined for #119): the user said no to Android Auto,
+                        // so take the hotspot down (putting the phone off it) and restore the car's
+                        // Wi-Fi client only if it was on before.
+                        AppLog.i("AapService: CommManager teardown complete. User exit - switching the hotspot off and restoring the car Wi-Fi if it was on before.")
                         nativeAaHandshakeManager?.invalidateCredentials()
                         HotspotManager.setHotspotEnabled(this@AapService, false)
                         hotspotDownByUserExit = true
-                        HotspotManager.restorePausedStation(this@AapService, evenIfNotPaused = true)
+                        HotspotManager.restorePausedStation(this@AapService)
                     } else {
                         AppLog.i("AapService: CommManager teardown complete. Restarting the hotspot so the phone leaves the network.")
                         if (!HotspotManager.restart(this@AapService)) {
