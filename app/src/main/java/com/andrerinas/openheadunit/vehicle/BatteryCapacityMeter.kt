@@ -31,10 +31,13 @@ object BatteryCapacityMeter {
 
     private var accKwh = 0f
     private var accDrop = 0f
+    private var lastSavedKwh = Float.NaN
+    private var lastSavedDrop = Float.NaN
     private var loaded = false
     private var lastSoc: Float? = null
     private var usesPrecise = false
     private var lastAt = 0L
+    @Volatile private var cachedSamplesEntry: Pair<String, List<Sample>>? = null
 
     private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -78,8 +81,10 @@ object BatteryCapacityMeter {
             // Distance driven over the sample, as MG4 Dash records it ("m").
             val startKm = prefs(context).getFloat("acc_start_km", -1f).takeIf { it >= 0f }
             val driven = if (odometer != null && startKm != null) (odometer - startKm).coerceAtLeast(0f) else null
-            val list = samples(context) + Sample(System.currentTimeMillis(), kwh, accDrop, driven)
-            prefs(context).edit().putString("samples", toJson(list.takeLast(MAX_SAMPLES)))
+            val trimmed = (samples(context) + Sample(System.currentTimeMillis(), kwh, accDrop, driven)).takeLast(MAX_SAMPLES)
+            val json = toJson(trimmed)
+            cachedSamplesEntry = json to trimmed
+            prefs(context).edit().putString("samples", json)
                 .putFloat("acc_start_km", odometer ?: -1f).apply()
             AppLog.i("$TAG capacity sample %.1f kWh over %.1f %% and %s km".format(kwh, accDrop, driven?.let { "%.0f".format(it) } ?: "?"))
             SohHistory.log(context, "new MG4Link sample")
@@ -130,17 +135,33 @@ object BatteryCapacityMeter {
         val p = prefs(context)
         accKwh = p.getFloat("acc_kwh", 0f)
         accDrop = p.getFloat("acc_drop", 0f)
+        lastSavedKwh = accKwh
+        lastSavedDrop = accDrop
         loaded = true
     }
 
     private fun save(context: Context) {
+        if (accKwh == lastSavedKwh && accDrop == lastSavedDrop) return
+        lastSavedKwh = accKwh
+        lastSavedDrop = accDrop
         prefs(context).edit().putFloat("acc_kwh", accKwh).putFloat("acc_drop", accDrop).apply()
     }
 
-    fun samples(context: Context): List<Sample> = try {
-        parse(JSONArray(prefs(context).getString("samples", "[]")))
-    } catch (_: Exception) {
-        emptyList()
+    fun samples(context: Context): List<Sample> {
+        val raw = prefs(context).getString("samples", "[]") ?: "[]"
+        val entry = cachedSamplesEntry
+        if (entry != null && (raw === entry.first || raw == entry.first)) return entry.second
+        return synchronized(this) {
+            val recheck = cachedSamplesEntry
+            if (recheck != null && (raw === recheck.first || raw == recheck.first)) return recheck.second
+            val parsed = try {
+                parse(JSONArray(raw))
+            } catch (_: Exception) {
+                emptyList()
+            }
+            cachedSamplesEntry = raw to parsed
+            parsed
+        }
     }
 
     private fun parse(a: JSONArray): List<Sample> = (0 until a.length()).map { i ->
@@ -166,10 +187,14 @@ object BatteryCapacityMeter {
     fun restore(context: Context, samples: JSONArray?): Boolean {
         val list = runCatching { samples?.let(::parse).orEmpty() }.getOrNull() ?: return false
         val valid = list.filter { it.kwh in MIN_KWH..MAX_KWH && it.drop.isFinite() && it.drop > 0f }.takeLast(MAX_SAMPLES)
+        val json = toJson(valid)
         prefs(context).edit().remove("acc_kwh").remove("acc_drop").remove("acc_start_km")
-            .putString("samples", toJson(valid)).commit()
+            .putString("samples", json).commit()
+        cachedSamplesEntry = json to valid
         accKwh = 0f
         accDrop = 0f
+        lastSavedKwh = 0f
+        lastSavedDrop = 0f
         lastSoc = null
         loaded = true
         AppLog.i("$TAG capacity samples restored from a backup: ${valid.size}")
@@ -216,8 +241,11 @@ object BatteryCapacityMeter {
     @Synchronized
     fun clear(context: Context) {
         prefs(context).edit().clear().apply()
+        cachedSamplesEntry = null
         accKwh = 0f
         accDrop = 0f
+        lastSavedKwh = 0f
+        lastSavedDrop = 0f
         lastSoc = null
     }
 }

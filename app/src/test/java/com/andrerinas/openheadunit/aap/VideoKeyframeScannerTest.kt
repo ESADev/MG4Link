@@ -112,4 +112,13 @@ class VideoKeyframeScannerTest {
         val nals = IntArray(9) { if (it == 8) 0x65 else 0x41 }
         assertFalse(scan(accessUnit(*nals), isHevc = false))
     }
+
+    @Test
+    fun `a keyframe beyond the 512-byte scan cap is not scanned for`() {
+        // Large non-IDR P-frame followed by an IDR start code after byte 512: must stop at 512 B.
+        val data = ByteArray(1024)
+        data[0] = 0; data[1] = 0; data[2] = 0; data[3] = 1; data[4] = 0x41
+        data[600] = 0; data[601] = 0; data[602] = 0; data[603] = 1; data[604] = 0x65
+        assertFalse(scan(data, isHevc = false))
+    }
 }

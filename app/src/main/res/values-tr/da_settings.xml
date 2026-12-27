@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">Android Auto üzerinde yukarıdan aşağı kaydırarak aracın hızlı ayarlarını (ısıtma…) açar. SWI68\'de aracın arama bildirimi yeniden Android Auto üzerinde görünür. Kapalı: bunun yerine MG4 Dash kısayol menüsünü kullanın.</string>
     <string name="dset_video_res">Video çözünürlüğü</string>
     <string name="dset_video_res_summary">Android Auto bağlanıyor ancak görüntü gelmiyorsa 720p seçin. Bir sonraki bağlantıda uygulanır.</string>
+    <string name="dset_video_fps">Video kare hızı</string>
+    <string name="dset_video_fps_summary">60 fps daha akıcı görüntü sunar (USB veya 5 GHz Wi-Fi önerilir), ancak telefon ve Wi-Fi bant genişliğini daha fazla kullanır. Bir sonraki bağlantıda uygulanır.</string>
 </resources>

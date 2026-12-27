@@ -1,7 +1,6 @@
 package com.andrerinas.openheadunit.utils
 
-import com.google.protobuf.ByteString
-import com.google.protobuf.UnknownFieldSet
+import com.andrerinas.openheadunit.aap.protocol.proto.Control
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -13,14 +12,18 @@ class PhoneIdentityTest {
 
     private val paired = listOf("AA:AA:AA:AA:AA:01" to "Pixel 7", "AA:AA:AA:AA:AA:02" to "Galaxy S23")
 
-    private fun request(instanceId: String?): UnknownFieldSet {
-        if (instanceId == null) return UnknownFieldSet.getDefaultInstance()
-        val info = UnknownFieldSet.newBuilder()
-            .addField(1, UnknownFieldSet.Field.newBuilder().addLengthDelimited(ByteString.copyFromUtf8(instanceId)).build())
-            .build()
-        return UnknownFieldSet.newBuilder()
-            .addField(6, UnknownFieldSet.Field.newBuilder().addLengthDelimited(info.toByteString()).build())
-            .build()
+    private fun request(instanceId: String?): Control.ServiceDiscoveryRequest {
+        val builder = Control.ServiceDiscoveryRequest.newBuilder()
+            .setPhoneName("Android")
+            .setPhoneBrand("Google")
+        if (instanceId != null) {
+            builder.setPhoneInfo(
+                Control.ServiceDiscoveryRequest.PhoneInfo.newBuilder()
+                    .setInstanceId(instanceId)
+                    .build()
+            )
+        }
+        return builder.build()
     }
 
     @Test fun `the instance id is read from the phone info`() {

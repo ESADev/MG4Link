@@ -15,26 +15,33 @@ import kotlin.math.sin
  */
 internal class Upsampler3x : VoiceUpsampler {
 
-    private val history = FloatArray(TAPS_PER_PHASE)
+    // 2x mirrored circular delay line: newest sample is written at both `head` and `head + TAPS_PER_PHASE`,
+    // eliminating 16,000 System.arraycopy() calls/sec while producing bit-exact FIR output.
+    private val history = FloatArray(TAPS_PER_PHASE * 2)
+    private var head = TAPS_PER_PHASE
 
     /** Writes `count * 3` samples into [out] and returns that number. */
     override fun process(input: ShortArray, count: Int, out: ShortArray): Int {
         var o = 0
         for (i in 0 until count) {
-            // Shift the newest sample in; history[0] is x[k].
-            System.arraycopy(history, 0, history, 1, TAPS_PER_PHASE - 1)
-            history[0] = input[i].toFloat()
+            head = if (head == 0) TAPS_PER_PHASE - 1 else head - 1
+            val s = input[i].toFloat()
+            history[head] = s
+            history[head + TAPS_PER_PHASE] = s
             for (phase in 0 until 3) {
                 var acc = 0f
                 val taps = PHASES[phase]
-                for (m in 0 until TAPS_PER_PHASE) acc += taps[m] * history[m]
+                for (m in 0 until TAPS_PER_PHASE) acc += taps[m] * history[head + m]
                 out[o++] = acc.toInt().coerceIn(-32768, 32767).toShort()
             }
         }
         return o
     }
 
-    override fun reset() = history.fill(0f)
+    override fun reset() {
+        history.fill(0f)
+        head = TAPS_PER_PHASE
+    }
 
     companion object {
         private const val TAPS_PER_PHASE = 64

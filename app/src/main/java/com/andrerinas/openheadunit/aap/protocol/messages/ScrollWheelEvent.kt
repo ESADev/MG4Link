@@ -3,7 +3,7 @@ package com.andrerinas.openheadunit.aap.protocol.messages
 import com.andrerinas.openheadunit.aap.AapMessage
 import com.andrerinas.openheadunit.aap.protocol.Channel
 import com.andrerinas.openheadunit.aap.protocol.proto.Input
-import com.google.protobuf.Message
+import com.google.protobuf.MessageLite
 
 
 
@@ -12,7 +12,7 @@ class ScrollWheelEvent(timeStamp: Long, delta: Int)
     companion object {
         const val KEYCODE_SCROLL_WHEEL = 65536
 
-        private fun makeProto(timeStamp: Long, delta: Int): Message {
+        private fun makeProto(timeStamp: Long, delta: Int): MessageLite {
 
             return Input.InputReport.newBuilder().also {
                 it.timestamp = timeStamp * 1000000L

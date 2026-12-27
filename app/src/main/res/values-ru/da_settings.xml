@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">Открывает быстрые настройки автомобиля (обогрев…) свайпом сверху вниз поверх Android Auto. Выкл.: используйте меню ярлыков MG4 Dash.</string>
     <string name="dset_video_res">Разрешение видео</string>
     <string name="dset_video_res_summary">Выберите 720p, если Android Auto подключается, но изображения нет. Настройка применяется при следующем подключении.</string>
+    <string name="dset_video_fps">Частота кадров видео</string>
+    <string name="dset_video_fps_summary">60 fps делает видео плавнее (лучше по USB или Wi-Fi 5 ГГц), но сильнее нагружает телефон и канал Wi-Fi. Применяется при следующем подключении.</string>
 </resources>

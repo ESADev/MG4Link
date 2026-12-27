@@ -257,7 +257,7 @@ class NativeAaHandshakeManager(
                 )
                 return false
             }
-            delay(250)
+            delay(50)
         }
     }
 
@@ -786,8 +786,8 @@ class NativeAaHandshakeManager(
 
         pokeJob?.cancel()
         pokeJob = scope.launch(Dispatchers.IO + CoroutineName("NativeAa-Wakeup")) {
-            AppLog.d("NativeAA: triggerPoke() delay starting (2s)...")
-            delay(2000) // Small safety delay before connecting
+            AppLog.d("NativeAA: triggerPoke() delay starting (250ms)...")
+            delay(250) // Brief settle delay before connecting
 
             while (isRunning && isActive) {
                 val settling = isHandoffSettling()
@@ -1242,22 +1242,23 @@ class NativeAaHandshakeManager(
                     // about to hand over, and losing the phone's Type 2 that way would stall the
                     // handshake until its stage deadline for no visible reason. tryReceive()
                     // cannot lose anything; 25 ms of latency costs nothing here.
-                    val deadline = SystemClock.elapsedRealtime() + budgetMs
                     var msg: ProtobufMessage? = null
-                    while (true) {
-                        val result = inbound.tryReceive()
+                    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+                    val result = kotlinx.coroutines.selects.select<kotlinx.coroutines.channels.ChannelResult<ProtobufMessage>?> {
+                        inbound.onReceiveCatching { it }
+                        onTimeout(budgetMs.coerceAtLeast(1L)) { null }
+                    }
+                    if (result != null) {
                         val received = result.getOrNull()
-                        if (received != null) { msg = received; break }
-                        if (result.isClosed) {
+                        if (received != null) {
+                            msg = received
+                        } else if (result.isClosed) {
                             readerClosed = true
                             // Not a failure in itself: aa-proxy-rs treats a reset mid-bootstrap as
                             // retriable, and a phone that has our credentials may legitimately
                             // drop Bluetooth while it associates. Stage deadlines still bound us.
                             AppLog.d("NativeAA: Bluetooth read channel closed by the phone or the socket.")
-                            break
                         }
-                        if (SystemClock.elapsedRealtime() >= deadline) break
-                        delay(25)
                     }
                     if (msg != null) {
                         AppLog.i("NativeAA: [RX] Received Type ${msg.type} (Payload size: ${msg.payload.size})")

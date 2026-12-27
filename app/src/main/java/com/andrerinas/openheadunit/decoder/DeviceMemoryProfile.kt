@@ -71,8 +71,8 @@ enum class DeviceMemoryProfile {
          */
         fun read(context: Context): DeviceMemoryReading {
             val totalRamMb = readTotalRamMb(context)
-            val heapLimitMb = Runtime.getRuntime().maxMemory() / BYTES_PER_MB
             val memoryClassMb = runCatching { activityManager(context).memoryClass.toLong() }.getOrDefault(0L)
+            val heapLimitMb = if (memoryClassMb > 0L) memoryClassMb else Runtime.getRuntime().maxMemory() / BYTES_PER_MB
             val lowRam = runCatching {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT && activityManager(context).isLowRamDevice
             }.getOrDefault(false)

@@ -26,7 +26,12 @@ class NightModeManager(
     private var lastEmittedValue: Boolean? = null
     private var isCarSignalObserverRegistered = false
     private var isCarSkinObserverRegistered = false
-    
+    private var lastGpsRecalcMs = 0L
+    @Volatile private var started = false
+    @Volatile private var cachedCarLights: Boolean? = null
+    private var lightsReadPending = false
+    private var initialLightsRead = false
+
     private val handler = Handler(Looper.getMainLooper())
 
     // Debouncing
@@ -62,10 +67,33 @@ class NightModeManager(
         }
     }
 
-    // The car's lights have no change callback here: read them every few seconds, as MG4Dash does.
+    private var sessionGeneration = 0
+
+    // The car's lights have no change callback here: read them off the Main thread every few seconds.
     private val lightsPoll = object : Runnable {
         override fun run() {
-            update(debounce = false)
+            if (!started) return
+            if (!lightsReadPending) {
+                lightsReadPending = true
+                val gen = sessionGeneration
+                ioExecutor.execute {
+                    val value = try { com.evsuite.hardware.EVHardware.getLightsOn() } catch (_: Throwable) { null }
+                    handler.post {
+                        if (!started || gen != sessionGeneration) return@post
+                        lightsReadPending = false
+                        cachedCarLights = value
+                        val isFirst = !initialLightsRead
+                        if (value != null) initialLightsRead = true
+                        if (isFirst && value != null && lastEmittedValue != null && lastEmittedValue != value &&
+                            settings.nightMode == Settings.NightMode.AUTO && dashNight(context) == null) {
+                            // First async lights read arrived right after start(): apply immediately
+                            // instead of waiting CAR_MS (5 s) when headlights were already on at boot.
+                            lastEmittedValue = null
+                        }
+                        update(debounce = false)
+                    }
+                }
+            }
             handler.postDelayed(this, LIGHTS_POLL_MS)
         }
     }
@@ -73,6 +101,10 @@ class NightModeManager(
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == LocationUpdateIntent.action) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                // Sunrise/sunset angle changes slowly: no need to re-run IPCs on every 1 Hz GPS fix.
+                if (lastGpsRecalcMs != 0L && now - lastGpsRecalcMs < GPS_RECALC_INTERVAL_MS) return
+                lastGpsRecalcMs = now
                 nightModeCalculator = NightMode(settings, true)
             }
             update()
@@ -80,6 +112,11 @@ class NightModeManager(
     }
 
     fun start() {
+        sessionGeneration++
+        started = true
+        lightsReadPending = false
+        initialLightsRead = false
+        cachedCarLights = null
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_TIME_TICK)
             addAction(LocationUpdateIntent.action)
@@ -100,6 +137,10 @@ class NightModeManager(
     }
 
     fun stop() {
+        sessionGeneration++
+        started = false
+        lightsReadPending = false
+        cachedCarLights = null
         try { context.unregisterReceiver(receiver) } catch (e: Exception) {}
         context.contentResolver.unregisterContentObserver(dashThemeObserver)
         if (isCarSignalObserverRegistered) {
@@ -141,9 +182,16 @@ class NightModeManager(
             }
         }
 
-        // 2. The car's lights, for Auto (Like the car)
+        // 2. The car's lights, for Auto (Like the car): poll immediately on start, then every 3 s.
         handler.removeCallbacks(lightsPoll)
-        if (settings.nightMode == Settings.NightMode.AUTO) handler.postDelayed(lightsPoll, LIGHTS_POLL_MS)
+        if (settings.nightMode == Settings.NightMode.AUTO) {
+            handler.post(lightsPoll)
+        } else {
+            sessionGeneration++
+            lightsReadPending = false
+            cachedCarLights = null
+            initialLightsRead = false
+        }
 
         // 3. The car's day/night skin, for Auto on cars that have one
         if (settings.nightMode == Settings.NightMode.AUTO && carSkinNight(context) != null) {
@@ -168,6 +216,34 @@ class NightModeManager(
          */
         const val CAR_SKIN_KEY = "SKIN_THEME_CONFIG"
         private const val LIGHTS_POLL_MS = 3_000L
+        private const val GPS_RECALC_INTERVAL_MS = 5 * 60_000L
+        private const val DASH_PKG_CACHE_MS = 60_000L
+
+        private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "NightMode-IO").apply { isDaemon = true }
+        }
+
+        @Volatile private var cachedDashAppContext: Context? = null
+        @Volatile private var cachedDashInstalled: Boolean? = null
+        @Volatile private var cachedDashCheckedAtMs = 0L
+
+        private fun isDashEnabled(context: Context): Boolean {
+            val appCtx = context.applicationContext ?: context
+            val now = android.os.SystemClock.elapsedRealtime()
+            val cached = cachedDashInstalled
+            if (cached != null && cachedDashAppContext === appCtx && now - cachedDashCheckedAtMs in 0 until DASH_PKG_CACHE_MS) {
+                return cached
+            }
+            val enabled = try {
+                appCtx.packageManager.getApplicationInfo(Mg4DashContract.MG4DASH_PACKAGE, 0).enabled
+            } catch (_: Exception) {
+                false
+            }
+            cachedDashAppContext = appCtx
+            cachedDashInstalled = enabled
+            cachedDashCheckedAtMs = now
+            return enabled
+        }
 
         /**
          * Like the car: the lights first (the skin can be pinned to dark or light in the car's
@@ -182,7 +258,7 @@ class NightModeManager(
          * true in dark, false in light, null without it or when it does not say.
          */
         fun dashNight(context: Context): Boolean? = try {
-            if (!context.packageManager.getApplicationInfo(Mg4DashContract.MG4DASH_PACKAGE, 0).enabled) null
+            if (!isDashEnabled(context)) null
             else Mg4DashContract.themeNight(
                 SystemSettings.Global.getString(context.contentResolver, Mg4DashContract.GLOBAL_THEME))
         } catch (_: Exception) {
@@ -211,6 +287,7 @@ class NightModeManager(
     // Made public so Service can force an update
     fun update(debounce: Boolean = true) {
         var isNight = false
+        var dashActive = false
 
         when (settings.nightMode) {
             Settings.NightMode.CAR_SIGNAL -> {
@@ -229,7 +306,18 @@ class NightModeManager(
             }
             // Auto follows the car's own day/night skin where there is one.
             Settings.NightMode.AUTO -> {
-                isNight = autoNight(context, settings) { nightModeCalculator.isSunriseSunsetNight }
+                val dash = dashNight(context)
+                if (dash != null) {
+                    dashActive = true
+                    isNight = dash
+                } else {
+                    val car = cachedCarLights ?: carSkinNight(context)
+                    isNight = if (car == null) {
+                        nightModeCalculator.isSunriseSunsetNight
+                    } else {
+                        car || (settings.hasSunriseLocation && nightModeCalculator.isSunriseSunsetNight)
+                    }
+                }
             }
             // Delegate to standard calculator for other modes (Sun, Day, Night)
             else -> {
@@ -239,8 +327,7 @@ class NightModeManager(
         }
 
         // Apply
-        val wait = NightHold.waitMs(settings.nightMode, lastEmittedValue, debounce,
-            dash = settings.nightMode == Settings.NightMode.AUTO && dashNight(context) != null)
+        val wait = NightHold.waitMs(settings.nightMode, lastEmittedValue, debounce, dash = dashActive)
         if (wait > 0) {
             if (isNight == lastEmittedValue) {
                 // Back as it was before the wait ended (a bridge, a short tunnel): nothing changes.

@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">Otevře rychlá nastavení vozu (topení…) přejetím od horního okraje obrazovky Android Auto. Je-li funkce vypnuta, používejte nabídku zkratek MG4 Dash.</string>
     <string name="dset_video_res">Rozlišení videa</string>
     <string name="dset_video_res_summary">Zvolte 720p, pokud se Android Auto připojí, ale nezobrazí se obraz. Platí od příštího připojení.</string>
+    <string name="dset_video_fps">Snímková frekvence videa</string>
+    <string name="dset_video_fps_summary">60 fps poskytuje plynulejší obraz (nejlépe přes USB nebo 5 GHz Wi-Fi), ale více zatěžuje telefon a Wi-Fi. Platí od příštího připojení.</string>
 </resources>

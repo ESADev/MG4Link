@@ -544,7 +544,7 @@ object HotspotManager {
         while (true) {
             if (isApUp(context)) return true
             if (System.currentTimeMillis() >= deadline) return false
-            try { Thread.sleep(400) } catch (e: InterruptedException) { return false }
+            try { Thread.sleep(150) } catch (e: InterruptedException) { return false }
         }
     }
 

@@ -305,6 +305,9 @@ internal object ClusterGuidanceCard {
         }
     }
 
+    @Volatile private var cachedBackdropKey: Long = -1L
+    @Volatile private var cachedBackdropPixels: IntArray? = null
+
     /**
      * Black under the card, so the car's own guidance text and arrow do not show through (#108),
      * with the extra map's rounded corners and edge fade to transparent (#86), or a sharp edge
@@ -312,20 +315,26 @@ internal object ClusterGuidanceCard {
      */
     internal fun backdrop(bitmap: Bitmap, fade: Boolean = true) {
         val side = bitmap.width
-        val k = side / 260f
-        val radius = ClusterVideo.CLUSTER_CORNER * k
-        val width = ClusterVideo.CLUSTER_FADE * k
-        val half = side / 2f
-        val pixels = IntArray(side * side)
-        for (y in 0 until side) for (x in 0 until side) {
-            // Signed distance to the rounded square's edge, negative inside.
-            val qx = abs(x + 0.5f - half) - (half - radius)
-            val qy = abs(y + 0.5f - half) - (half - radius)
-            val dist = hypot(max(qx, 0f), max(qy, 0f)) + min(max(qx, qy), 0f) - radius
-            // Faded over its width, or a one-pixel soft edge as the map's corners.
-            val linear = (if (fade) -dist / width else 0.5f - dist).coerceIn(0f, 1f)
-            val alpha = if (fade) linear * linear * (3f - 2f * linear) else linear
-            pixels[y * side + x] = (alpha * 255f).roundToInt() shl 24
+        val key = (side.toLong() shl 1) or (if (fade) 1L else 0L)
+        var pixels = if (cachedBackdropKey == key) cachedBackdropPixels else null
+        if (pixels == null || pixels.size != side * side) {
+            val k = side / 260f
+            val radius = ClusterVideo.CLUSTER_CORNER * k
+            val width = ClusterVideo.CLUSTER_FADE * k
+            val half = side / 2f
+            pixels = IntArray(side * side)
+            for (y in 0 until side) for (x in 0 until side) {
+                // Signed distance to the rounded square's edge, negative inside.
+                val qx = abs(x + 0.5f - half) - (half - radius)
+                val qy = abs(y + 0.5f - half) - (half - radius)
+                val dist = hypot(max(qx, 0f), max(qy, 0f)) + min(max(qx, qy), 0f) - radius
+                // Faded over its width, or a one-pixel soft edge as the map's corners.
+                val linear = (if (fade) -dist / width else 0.5f - dist).coerceIn(0f, 1f)
+                val alpha = if (fade) linear * linear * (3f - 2f * linear) else linear
+                pixels[y * side + x] = (alpha * 255f).roundToInt() shl 24
+            }
+            cachedBackdropPixels = pixels
+            cachedBackdropKey = key
         }
         bitmap.setPixels(pixels, 0, side, 0, 0, side, side)
     }

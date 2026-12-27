@@ -22,6 +22,7 @@ object Mg4DashBattery {
     const val PACKAGE = "app.mg4dash"
     private const val PREFS_FILE = "shared_prefs/mg4launcher.xml"
     private const val MONTH_MS = 30L * 24 * 3600_000L
+    private const val PKG_CACHE_MS = 60_000L
 
     data class Reading(
         /** Nameplate kWh (51, 64 or 77), or null when MG4 Dash has neither a choice nor a measurement. */
@@ -36,6 +37,9 @@ object Mg4DashBattery {
 
     @Volatile private var cached: Reading? = null
     @Volatile private var cachedStamp = Long.MIN_VALUE
+    @Volatile private var cachedPrefsAppContext: Context? = null
+    @Volatile private var cachedPrefsFile: File? = null
+    @Volatile private var cachedPrefsFileCheckedAt = 0L
 
     fun read(context: Context): Reading? {
         // While MG4 Dash is being updated its file is briefly out of reach: the last reading holds,
@@ -60,12 +64,26 @@ object Mg4DashBattery {
     internal fun forgetLastReading() {
         cached = null
         cachedStamp = Long.MIN_VALUE
+        cachedPrefsAppContext = null
+        cachedPrefsFile = null
+        cachedPrefsFileCheckedAt = 0L
     }
 
-    private fun prefsFile(context: Context): File? = runCatching {
-        val dataDir = context.packageManager.getApplicationInfo(PACKAGE, 0).dataDir
-        File(dataDir, PREFS_FILE).takeIf { it.canRead() }
-    }.getOrNull()
+    private fun prefsFile(context: Context): File? {
+        val appCtx = context.applicationContext ?: context
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (cachedPrefsAppContext === appCtx && cachedPrefsFileCheckedAt != 0L && now - cachedPrefsFileCheckedAt in 0 until PKG_CACHE_MS) {
+            return cachedPrefsFile?.takeIf { it.canRead() }
+        }
+        val resolved = runCatching {
+            val dataDir = appCtx.packageManager.getApplicationInfo(PACKAGE, 0).dataDir
+            File(dataDir, PREFS_FILE)
+        }.getOrNull()
+        cachedPrefsAppContext = appCtx
+        cachedPrefsFile = resolved
+        cachedPrefsFileCheckedAt = now
+        return resolved?.takeIf { it.canRead() }
+    }
 
     internal fun parse(xml: InputStream, now: Long): Reading? =
         parseRaw(xml)?.let { fromValues(it.first, it.second, now) }

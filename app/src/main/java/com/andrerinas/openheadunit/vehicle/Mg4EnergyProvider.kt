@@ -26,6 +26,8 @@ object Mg4EnergyProvider {
     private const val METER_MS = 1_000L
     private const val DASH_CHECK_MS = 60_000L
     private const val STALE_MS = 3 * 60_000L
+    private const val LOG_HEARTBEAT_MS = 5 * 60_000L
+    private const val IDLE_METER_DIVISOR = 4
     /** Cover SAIC CarService / CPM bind ladder (retries out to 60s). */
     private const val INITIAL_READ_TIMEOUT_MS = 60_000L
     private const val INITIAL_RETRY_MS = 500L
@@ -52,6 +54,12 @@ object Mg4EnergyProvider {
     private var meterFuture: ScheduledFuture<*>? = null
     private var dashMeasures = false
     private var dashCheckedAt = 0L
+    private var idleMeterTick = 0
+    private var lastLoggedPct = Int.MIN_VALUE
+    private var lastLoggedRangeKm = Int.MIN_VALUE
+    private var lastLoggedCapWh = Int.MIN_VALUE
+    private var lastLoggedScale: TrueSoc.Table? = null
+    private var lastLoggedAtMs = 0L
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "diauto-mg4-energy").apply { isDaemon = true }
     }
@@ -73,7 +81,7 @@ object Mg4EnergyProvider {
             // Where the drive is kept, so that the app restarted on the road does not take it for a new one.
             runCatching { DriveStart.store = DriveStartFile(File(context.applicationContext.filesDir, "drive_start")) }
             try {
-                EVHardware.init(context.applicationContext)
+                EVHardware.init(context.applicationContext, telemetryOnly = true)
                 initialized = true
                 AppLog.i(
                     "$TAG energy start firmware=${FirmwareInfo.getDetectedString()} " +
@@ -95,15 +103,18 @@ object Mg4EnergyProvider {
             } catch (error: Throwable) {
                 AppLog.e("$TAG EVHardware init failed; EV energy disabled: ${error.message}")
             }
-            if (pollFuture == null) {
-                pollFuture = executor.scheduleWithFixedDelay(
-                    ::poll, POLL_MS, POLL_MS, TimeUnit.MILLISECONDS,
-                )
-            }
-            if (meterFuture == null) {
-                meterFuture = executor.scheduleWithFixedDelay(
-                    ::readMeter, METER_MS, METER_MS, TimeUnit.MILLISECONDS,
-                )
+            synchronized(this@Mg4EnergyProvider) {
+                if (!started) return@synchronized
+                if (pollFuture == null) {
+                    pollFuture = executor.scheduleWithFixedDelay(
+                        ::poll, POLL_MS, POLL_MS, TimeUnit.MILLISECONDS,
+                    )
+                }
+                if (meterFuture == null) {
+                    meterFuture = executor.scheduleWithFixedDelay(
+                        ::readMeter, METER_MS, METER_MS, TimeUnit.MILLISECONDS,
+                    )
+                }
             }
         }
     }
@@ -124,6 +135,7 @@ object Mg4EnergyProvider {
 
     @Synchronized
     fun stop() {
+        started = false
         pollFuture?.cancel(false)
         pollFuture = null
         meterFuture?.cancel(false)
@@ -144,7 +156,7 @@ object Mg4EnergyProvider {
     ): EnergySnapshot? {
         return runCatching {
             if (!initialized) {
-                EVHardware.init(context.applicationContext)
+                EVHardware.init(context.applicationContext, telemetryOnly = true)
                 initialized = true
             }
             val car = EVHardware.getBatterySocPercent()?.toDouble() ?: return null
@@ -193,8 +205,17 @@ object Mg4EnergyProvider {
                 runCatching { TrueSoc.refresh(ctx) }
             }
             // Every drive while trips or the consumption learning are on; Maps' forecasts need its range from MG4Link.
-            val recording = App.provide(ctx).settings.let {
+            val component = App.provide(ctx)
+            val recording = component.settings.let {
                 (it.tripRecording || it.consumptionLearning || it.otherAppsLearning) && it.batteryForGoogleMaps
+            }
+            // When AA is disconnected and the car is confirmed stationary, sample every 4 s (within
+            // BatteryCapacityMeter's 5 s MAX_STEP_MS) instead of 1 Hz to cut idle Binder IPCs.
+            if (!recording && !component.commManager.isConnected) {
+                val speed = runCatching { EVHardware.getVehicleSpeedKmh() }.getOrNull()
+                if (speed != null && speed < 1f && (idleMeterTick++ % IDLE_METER_DIVISOR) != 0) return@runCatching
+            } else {
+                idleMeterTick = 0
             }
             val r = EVHardware.getCapacityReading()
             // Also when MG4 Dash measures (its value is the one used): both are in the log, to compare.
@@ -281,11 +302,25 @@ object Mg4EnergyProvider {
             carPercent = carPercent,
             scale = scale,
         )
-        latestMillis = SystemClock.elapsedRealtime()
-        AppLog.i(
-            "$TAG battery ${batteryPercent.roundToInt()}%" +
-                (if (scale != null) " true SOC (car ${carPercent.roundToInt()}%)" else "") +
-                " range ${rangeKm}km netCap=${capacityWh}Wh (car)",
-        )
+        val nowMs = SystemClock.elapsedRealtime()
+        latestMillis = nowMs
+        val shownPct = batteryPercent.roundToInt()
+        if (shownPct != lastLoggedPct ||
+            rangeKm != lastLoggedRangeKm ||
+            capacityWh != lastLoggedCapWh ||
+            scale != lastLoggedScale ||
+            nowMs - lastLoggedAtMs >= LOG_HEARTBEAT_MS
+        ) {
+            lastLoggedPct = shownPct
+            lastLoggedRangeKm = rangeKm
+            lastLoggedCapWh = capacityWh
+            lastLoggedScale = scale
+            lastLoggedAtMs = nowMs
+            AppLog.i(
+                "$TAG battery $shownPct%" +
+                    (if (scale != null) " true SOC (car ${carPercent.roundToInt()}%)" else "") +
+                    " range ${rangeKm}km netCap=${capacityWh}Wh (car)",
+            )
+        }
     }
 }

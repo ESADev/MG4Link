@@ -8,6 +8,7 @@ internal interface VoiceUpsampler {
     /** Writes the 48 kHz samples into [out] (room for `count * 3 + MAX_EXTRA`) and returns their number. */
     fun process(input: ShortArray, count: Int, out: ShortArray): Int
     fun reset()
+    fun close() {}
 
     companion object {
         /** A frame-based upsampler may hand back one frame more than `count * 3`. */
@@ -100,17 +101,21 @@ internal class ExciterUpsampler(levelDb: Double) : VoiceUpsampler {
  * Opus 1.6's neural bandwidth extension (libopusbwe.so, BSD): recreates the 8-20 kHz band of a
  * 16 kHz voice, 20 ms frames at a time. Input is buffered to whole frames.
  */
-internal class OpusBwe private constructor(private val handle: Long) : VoiceUpsampler {
+internal class OpusBwe private constructor(handle: Long) : VoiceUpsampler {
+    private val handleRef = java.util.concurrent.atomic.AtomicLong(handle)
     private val frameIn = ShortArray(FRAME)
     private val frameOut = ShortArray(FRAME * 3)
     private var pending = 0
 
+    @Synchronized
     override fun process(input: ShortArray, count: Int, out: ShortArray): Int {
+        val h = handleRef.get()
+        if (h == 0L) return 0
         var o = 0
         for (i in 0 until count) {
             frameIn[pending++] = input[i]
             if (pending == FRAME) {
-                nativeProcess(handle, frameIn, frameOut)
+                nativeProcess(h, frameIn, frameOut)
                 System.arraycopy(frameOut, 0, out, o, FRAME * 3)
                 o += FRAME * 3
                 pending = 0
@@ -119,12 +124,20 @@ internal class OpusBwe private constructor(private val handle: Long) : VoiceUpsa
         return o
     }
 
+    @Synchronized
     override fun reset() {
         pending = 0
-        nativeReset(handle)
+        val h = handleRef.get()
+        if (h != 0L) nativeReset(h)
     }
 
-    protected fun finalize() = nativeDestroy(handle)
+    @Synchronized
+    override fun close() {
+        val h = handleRef.getAndSet(0L)
+        if (h != 0L) nativeDestroy(h)
+    }
+
+    protected fun finalize() = close()
 
     companion object {
         const val FRAME = 320

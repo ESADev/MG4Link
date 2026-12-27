@@ -10,8 +10,20 @@ class AapMediaPlayback(
     private val onAaMediaMetadata: ((MediaPlayback.MediaMetaData) -> Unit)?,
     private val onAaPlaybackStatus: ((MediaPlayback.MediaPlaybackStatus) -> Unit)?
 ) {
-    private val messageBuffer = ByteBuffer.allocate(1024 * 1024) // 1MB to handle large album art
+    private var messageBuffer = ByteBuffer.allocate(INITIAL_BUFFER_BYTES)
     private var started = false
+
+    private fun ensureCapacity(additionalBytes: Int): Boolean {
+        if (messageBuffer.remaining() >= additionalBytes) return true
+        val needed = messageBuffer.position() + additionalBytes
+        if (needed > MAX_BUFFER_BYTES) return false
+        var cap = messageBuffer.capacity()
+        while (cap < needed) cap *= 2
+        val grown = ByteBuffer.allocate(cap.coerceAtMost(MAX_BUFFER_BYTES))
+        grown.put(messageBuffer.array(), 0, messageBuffer.position())
+        messageBuffer = grown
+        return true
+    }
 
     /** Whether a fragment with [flags] continues a title and cover message being put together. */
     fun takesContinuation(flags: Int): Boolean =
@@ -57,17 +69,32 @@ class AapMediaPlayback(
         when (flags) {
             FLAG_FIRST_FRAGMENT -> {
                 messageBuffer.clear()
-                messageBuffer.put(message.data, message.dataOffset, message.size - message.dataOffset)
-                started = true
+                val len = message.size - message.dataOffset
+                if (len > 0 && ensureCapacity(len)) {
+                    messageBuffer.put(message.data, message.dataOffset, len)
+                    started = true
+                } else {
+                    started = false
+                }
             }
 
             FLAG_MIDDLE_FRAGMENT -> {
                 if (!started) return
+                if (!ensureCapacity(message.size)) {
+                    started = false
+                    messageBuffer.clear()
+                    return
+                }
                 messageBuffer.put(message.data, 0, message.size)
             }
 
             FLAG_LAST_FRAGMENT -> {
                 if (!started) return
+                if (!ensureCapacity(message.size)) {
+                    started = false
+                    messageBuffer.clear()
+                    return
+                }
                 messageBuffer.put(message.data, 0, message.size)
                 messageBuffer.flip()
                 try {
@@ -108,5 +135,7 @@ class AapMediaPlayback(
         const val FLAG_FIRST_FRAGMENT = 0x09
         const val FLAG_MIDDLE_FRAGMENT = 0x08
         const val FLAG_LAST_FRAGMENT = 0x0A
+        const val INITIAL_BUFFER_BYTES = 64 * 1024
+        const val MAX_BUFFER_BYTES = 2 * 1024 * 1024
     }
 }

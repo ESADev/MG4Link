@@ -25,25 +25,44 @@ object SideMargins {
     const val MAX_FRACTION = 3
 
     private val requests = mutableMapOf<Pair<String, Side>, Int>()
+    @Volatile private var maxLeftRaw = 0
+    @Volatile private var maxRightRaw = 0
+
+    private fun recomputeRawMax() {
+        var l = 0
+        var r = 0
+        for ((key, value) in requests) {
+            if (key.second == Side.LEFT) {
+                if (value > l) l = value
+            } else {
+                if (value > r) r = value
+            }
+        }
+        maxLeftRaw = l
+        maxRightRaw = r
+    }
 
     /** Records [owner]'s request; returns true when the effective margins changed. */
     @Synchronized
     fun request(owner: String, side: Side, px: Int, screenWidthPx: Int): Boolean {
         val before = effective(screenWidthPx)
         if (px <= 0) requests.remove(owner to side) else requests[owner to side] = px
+        recomputeRawMax()
         return effective(screenWidthPx) != before
     }
 
     /** Effective (left, right) reservation in screen pixels, widest request per side, capped. */
-    @Synchronized
     fun effective(screenWidthPx: Int): Pair<Int, Int> {
         val cap = if (screenWidthPx > 0) screenWidthPx / MAX_FRACTION else 0
-        fun side(s: Side) = (requests.filterKeys { it.second == s }.values.maxOrNull() ?: 0).coerceIn(0, cap)
-        return side(Side.LEFT) to side(Side.RIGHT)
+        return maxLeftRaw.coerceIn(0, cap) to maxRightRaw.coerceIn(0, cap)
     }
 
     @Synchronized
-    fun clear() = requests.clear()
+    fun clear() {
+        requests.clear()
+        maxLeftRaw = 0
+        maxRightRaw = 0
+    }
 
     /** Screen pixels to the video's pixels, the unit Android Auto's margins are given in. */
     fun toVideoPx(screenPx: Int, screenWidthPx: Int, videoWidthPx: Int): Int =

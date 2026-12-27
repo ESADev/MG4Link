@@ -124,11 +124,18 @@ class MainActivity : BaseActivity() {
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
 
-        if (com.evsuite.hardware.diag.CrashLogger.hasReport(this)) {
-            val report = com.evsuite.hardware.diag.CrashLogger.read(this)
-            AppLog.e("Previous crash report:\n$report")
-            // Shown once: at every opening it read as a new crash, even after an update (#91).
-            if (com.andrerinas.openheadunit.utils.CrashReportNotice.takeIfNew(this, report)) showCrashReportDialog(report)
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (com.evsuite.hardware.diag.CrashLogger.hasReport(this@MainActivity)) {
+                val report = com.evsuite.hardware.diag.CrashLogger.read(this@MainActivity)
+                AppLog.e("Previous crash report:\n$report")
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    if (!isFinishing && !isDestroyed &&
+                        com.andrerinas.openheadunit.utils.CrashReportNotice.takeIfNew(this@MainActivity, report)
+                    ) {
+                        showCrashReportDialog(report)
+                    }
+                }
+            }
         }
 
         val appSettings = Settings(this)
@@ -490,18 +497,16 @@ class MainActivity : BaseActivity() {
 
     private fun showSplashWithDelay(delayMs: Long) {
         val overlay = findViewById<View>(R.id.splash_overlay) ?: return
-        lifecycleScope.launch(Dispatchers.Main) {
-            if (delayMs > 0) {
-                delay(delayMs)
+        // Never block touch input while the splash fades out.
+        overlay.isClickable = false
+        overlay.isFocusable = false
+        overlay.animate()
+            .alpha(0f)
+            .setDuration(150)
+            .withEndAction {
+                overlay.visibility = View.GONE
             }
-            overlay.animate()
-                .alpha(0f)
-                .setDuration(300)
-                .withEndAction {
-                    overlay.visibility = View.GONE
-                }
-                .start()
-        }
+            .start()
     }
 
     override fun onStart() {

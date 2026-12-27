@@ -37,6 +37,7 @@ object PhoneProfiles {
         "night-mode",
         "car-pulldown-over-aa",
         "resolutionId",
+        Settings.KEY_FPS_LIMIT,
         "extra-map",
         "map-target",                 // the instrument cluster or MG4 Dash's tile
         "map-theme",
@@ -293,14 +294,14 @@ object PhoneProfiles {
         if (known(profiles, OTHERS)) return
         val edit = profiles.edit().putBoolean("$OTHERS/known", true).putStringSet("$OTHERS/$COVERED", KEYS)
         KEYS.forEach { key -> copy(settings, edit, key, "$OTHERS/$key") }
-        edit.commit()
+        edit.apply()
     }
 
     /** A new phone's profile: [OTHERS]'s display settings, and the car's connection settings until it has its own. */
     private fun create(profiles: SharedPreferences, id: String) {
         val edit = profiles.edit().putBoolean("$id/known", true).putStringSet("$id/$COVERED", covered(profiles, OTHERS))
         KEYS.forEach { key -> copy(profiles, edit, "$OTHERS/$key", "$id/$key") }
-        edit.commit()
+        edit.apply()
     }
 
     /** Every value of profile [from] goes to profile [to]. */
@@ -311,7 +312,7 @@ object PhoneProfiles {
             edit.remove(key)
         }
         if (profiles.getString(LAST, null) == from) edit.putString(LAST, to)
-        edit.commit()
+        edit.apply()
     }
 
     /**
@@ -326,9 +327,10 @@ object PhoneProfiles {
             if (key in covered) copy(profiles, edit, "$id/$key", key) else copy(settings, keep, key, "$id/$key")
         }
         if (!covered.containsAll(KEYS)) keep.putStringSet("$id/$COVERED", KEYS)
-        keep.commit()
-        // Commit, not apply: the screen is declared to the phone right after, from these values.
-        edit.commit()
+        keep.apply()
+        // SharedPreferences.apply() updates the in-memory map synchronously before returning,
+        // so immediate reads see the new profile without blocking the poll thread on eMMC fsync.
+        edit.apply()
     }
 
     private fun store(profiles: SharedPreferences, settings: SharedPreferences, id: String, key: String) {

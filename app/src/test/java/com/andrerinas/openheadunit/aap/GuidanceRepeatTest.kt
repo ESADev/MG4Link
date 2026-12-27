@@ -100,7 +100,7 @@ class GuidanceRepeatTest {
 
     @Test fun `a stop of the cluster ends it too`() {
         guide()
-        phone(MsgType.INSTRUMENT_CLUSTER_STOP_VALUE, com.google.protobuf.Empty.getDefaultInstance())
+        phone(MsgType.INSTRUMENT_CLUSTER_STOP_VALUE, com.andrerinas.openheadunit.aap.protocol.proto.Control.ByeByeResponse.getDefaultInstance())
         assertEquals(1, during(60).size)
     }
 

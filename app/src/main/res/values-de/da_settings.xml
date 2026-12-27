@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">Öffnet die Schnelleinstellungen des Autos (Heizung…) durch Wischen von oben über Android Auto. Aus: Nutzen Sie stattdessen das Kurzbefehlmenü von MG4 Dash.</string>
     <string name="dset_video_res">Videoauflösung</string>
     <string name="dset_video_res_summary">Wählen Sie 720p, wenn Android Auto verbunden ist, aber kein Bild erscheint. Gilt ab der nächsten Verbindung.</string>
+    <string name="dset_video_fps">Videobildrate</string>
+    <string name="dset_video_fps_summary">60 fps sorgt für flüssigeres Video (am besten per USB oder 5-GHz-WLAN), beansprucht aber Telefon und WLAN stärker. Gilt ab der nächsten Verbindung.</string>
 </resources>

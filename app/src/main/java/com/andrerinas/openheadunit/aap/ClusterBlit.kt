@@ -61,6 +61,9 @@ internal class ClusterBlit(
     private var positionLocation = 0
     private var coordLocation = 0
     private var matrixLocation = 0
+    private var rectLocation = 0
+    private var radiusLocation = 0
+    private var fadeLocation = 0
     private var textureId = 0
     private var texture: SurfaceTexture? = null
     private val matrix = FloatArray(16)
@@ -135,6 +138,9 @@ internal class ClusterBlit(
         positionLocation = GLES20.glGetAttribLocation(program, "aPosition")
         coordLocation = GLES20.glGetAttribLocation(program, "aTexCoord")
         matrixLocation = GLES20.glGetUniformLocation(program, "uTexMatrix")
+        rectLocation = GLES20.glGetUniformLocation(program, "uRect")
+        radiusLocation = GLES20.glGetUniformLocation(program, "uRadius")
+        fadeLocation = GLES20.glGetUniformLocation(program, "uFade")
         val ids = IntArray(1)
         GLES20.glGenTextures(1, ids, 0)
         textureId = ids[0]
@@ -150,22 +156,14 @@ internal class ClusterBlit(
         input = Surface(st)
         AppLog.i("ClusterBlit: ${cropWidth}x$cropHeight at $cropLeft,$cropTop of ${codecWidth}x$codecHeight (#77)")
 
-        // Without their program the corners or the label are left out; the picture still shows.
-        cornerProgram = program("corner", ClusterShaders.CORNER_VERTEX, ClusterShaders.CORNER_FRAGMENT)
-        if (cornerProgram != 0) {
-            cornerPositionLocation = GLES20.glGetAttribLocation(cornerProgram, "aPosition")
-            cornerRectLocation = GLES20.glGetUniformLocation(cornerProgram, "uRect")
-            cornerRadiusLocation = GLES20.glGetUniformLocation(cornerProgram, "uRadius")
-            cornerFadeLocation = GLES20.glGetUniformLocation(cornerProgram, "uFade")
-        }
+        // Without their program the label is left out; corners/fade are folded into the picture shader.
         labelProgram = program("label", ClusterShaders.LABEL_VERTEX, ClusterShaders.LABEL_FRAGMENT)
         if (labelProgram != 0) {
             labelPositionLocation = GLES20.glGetAttribLocation(labelProgram, "aPosition")
             labelCoordLocation = GLES20.glGetAttribLocation(labelProgram, "aTexCoord")
         }
         if (cornerRadius > 0f) {
-            AppLog.i("ClusterBlit: corners $cornerRadius px, edge fade $edgeFade px, " +
-                "shader ${if (cornerProgram != 0) "ready" else "refused"} (#86)")
+            AppLog.i("ClusterBlit: corners $cornerRadius px, edge fade $edgeFade px (single-pass shader ready) (#86)")
         }
         val labelIds = IntArray(1)
         GLES20.glGenTextures(1, labelIds, 0)
@@ -175,18 +173,17 @@ internal class ClusterBlit(
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-        handler.post(labelTick)
     }
 
-    /** Reads the label's text every second; a new one is drawn at once, without waiting for a frame. */
+    /** Reads the label's text every second while a tile window is attached; pauses when detached. */
     private val labelTick: Runnable = object : Runnable {
         override fun run() {
-            if (released) return
+            if (released || window == EGL14.EGL_NO_SURFACE) return
             val text = runCatching { label() }.getOrNull()
             if (text != labelText) {
                 labelText = text
                 if (text != null) uploadLabel(text)
-                if (window != EGL14.EGL_NO_SURFACE && hasFrame) draw()
+                if (hasFrame) draw()
             }
             handler.postDelayed(this, LABEL_TICK_MS)
         }
@@ -291,10 +288,13 @@ internal class ClusterBlit(
             detachWindow()
             return
         }
+        handler.removeCallbacks(labelTick)
+        handler.post(labelTick)
         if (hasFrame) draw()
     }
 
     private fun detachWindow() {
+        handler.removeCallbacks(labelTick)
         if (window == EGL14.EGL_NO_SURFACE) return
         EGL14.eglMakeCurrent(display, offscreen, offscreen, context)
         EGL14.eglDestroySurface(display, window)
@@ -335,8 +335,7 @@ internal class ClusterBlit(
             GLES20.glClearColor(0f, 0f, 0f, if (cornerRadius > 0f) 0f else 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glViewport(target.left, target.bottom, target.width, target.height)
-            drawQuad(pictureCoords)
-            drawCorners(target)
+            drawQuad(pictureCoords, target)
             drawLabel(target)
             if (!EGL14.eglSwapBuffers(display, window)) {
                 AppLog.w("ClusterBlit: the tile's surface is gone (EGL error 0x${Integer.toHexString(EGL14.eglGetError())})")
@@ -352,13 +351,24 @@ internal class ClusterBlit(
         }
     }
 
-    private fun drawQuad(coords: FloatBuffer) {
+    private fun drawQuad(coords: FloatBuffer, target: ClusterCrop.Viewport? = null) {
         GLES20.glUseProgram(program)
         GLES20.glEnableVertexAttribArray(positionLocation)
         GLES20.glVertexAttribPointer(positionLocation, 2, GLES20.GL_FLOAT, false, 0, quadVertices)
         GLES20.glEnableVertexAttribArray(coordLocation)
         GLES20.glVertexAttribPointer(coordLocation, 2, GLES20.GL_FLOAT, false, 0, coords)
         GLES20.glUniformMatrix4fv(matrixLocation, 1, false, matrix, 0)
+        if (target != null && cornerRadius > 0f) {
+            val scale = target.width / cropWidth.toFloat()
+            GLES20.glUniform4f(rectLocation, target.left.toFloat(), target.bottom.toFloat(),
+                target.width.toFloat(), target.height.toFloat())
+            GLES20.glUniform1f(radiusLocation, cornerRadius * scale)
+            GLES20.glUniform1f(fadeLocation, edgeFade * scale)
+        } else {
+            GLES20.glUniform4f(rectLocation, 0f, 0f, 1f, 1f)
+            GLES20.glUniform1f(radiusLocation, 0f)
+            GLES20.glUniform1f(fadeLocation, 0f)
+        }
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -546,7 +556,22 @@ internal object ClusterShaders {
         precision mediump float;
         varying vec2 vTexCoord;
         uniform samplerExternalOES sTexture;
-        void main() { gl_FragColor = texture2D(sTexture, vTexCoord); }"""
+        uniform vec4 uRect;
+        uniform float uRadius;
+        uniform float uFade;
+        void main() {
+            vec4 col = texture2D(sTexture, vTexCoord);
+            if (uRadius > 0.0) {
+                vec2 halfSize = uRect.zw * 0.5;
+                vec2 q = abs(gl_FragCoord.xy - uRect.xy - halfSize) - (halfSize - vec2(uRadius));
+                float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;
+                float mask = uFade > 0.0 ? clamp((dist + uFade) / uFade, 0.0, 1.0) : clamp(dist + 0.5, 0.0, 1.0);
+                if (uFade > 0.0) mask = mask * mask * (3.0 - 2.0 * mask);
+                float keep = 1.0 - mask;
+                col = vec4(col.rgb * keep, col.a * keep);
+            }
+            gl_FragColor = col;
+        }"""
 
     /** Every source, by name, for the checks. */
     val ALL = mapOf(

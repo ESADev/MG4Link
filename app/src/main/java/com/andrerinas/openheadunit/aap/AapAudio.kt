@@ -22,7 +22,8 @@ internal class AapAudio(
         private val audioDecoder: AudioDecoder,
         private val audioManager: AudioManager,
         private val settings: Settings,
-        private val context: Context) {
+        private val context: Context,
+        private val isWireless: () -> Boolean = { true }) {
 
     /**
      * MEDIA focus must be attributed to AllGo AA on eh32 so SystemUI's media card
@@ -67,14 +68,14 @@ internal class AapAudio(
             playbackFocusMode()
         }
 
-    private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile private var audioFocusRequest: AudioFocusRequest? = null
     /** Kind of [audioFocusRequest]: a held media request does not cover a prompt. */
-    private var audioFocusKind: ProtocolFocusRoute.Kind? = null
-    private var legacyFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+    @Volatile private var audioFocusKind: ProtocolFocusRoute.Kind? = null
+    @Volatile private var legacyFocusListener: AudioManager.OnAudioFocusChangeListener? = null
 
     /** Which focus changes come from the car and have to reach the phone (see [CarFocusTracker]). */
     private val carFocus = CarFocusTracker()
-    private var audioFocusToken: Any? = null
+    @Volatile private var audioFocusToken: Any? = null
     @Volatile
     private var playbackFocusToken: Any? = null
 
@@ -219,7 +220,25 @@ internal class AapAudio(
     @Volatile
     private var selfDefeatingLatched = false
 
+    @Volatile private var released = false
     private val handler = Handler(Looper.getMainLooper())
+
+    /**
+     * Single-thread FIFO executor for Android AudioManager focus IPCs and Bluetooth A2DP probes,
+     * keeping blocking Binder calls off the AAP poll thread while preserving GAIN/RELEASE order
+     * and preventing zombie focus acquisitions after [releaseAllFocus].
+     */
+    fun runOnFocusThread(task: () -> Unit) {
+        if (released) return
+        focusExecutor.execute {
+            if (released) return@execute
+            try {
+                task()
+            } catch (e: Exception) {
+                AppLog.w("AapAudio: focus task failed: ${e.message}")
+            }
+        }
+    }
 
     /**
      * Whether a focus request the phone asked for over the protocol should reach the system.
@@ -467,74 +486,93 @@ internal class AapAudio(
      * for the rest of the session.
      */
     fun reclaimPlaybackFocusIfNeeded() {
-        if (!enableAudioSink) return
-        if (holdingPlaybackFocus) return
-        val channel = synchronized(activeAudioChannels) {
-            when {
-                activeAudioChannels.isEmpty() -> return
-                Channel.ID_AUD in activeAudioChannels -> Channel.ID_AUD
-                else -> activeAudioChannels.first()
+        if (!enableAudioSink || released) return
+        runOnFocusThread {
+            if (holdingPlaybackFocus) return@runOnFocusThread
+            val channel = synchronized(activeAudioChannels) {
+                when {
+                    activeAudioChannels.isEmpty() -> return@runOnFocusThread
+                    Channel.ID_AUD in activeAudioChannels -> Channel.ID_AUD
+                    else -> activeAudioChannels.first()
+                }
             }
-        }
-        val btMediaLinkActive = BluetoothHelper.isA2dpMediaLinkActive(context)
-        val mode = playbackFocusModeForChannel(channel)
-        val acquire = PlaybackFocusPolicy.shouldAcquire(
-            mode = mode,
-            audioSinkEnabled = enableAudioSink,
-            isAudioChannel = true,
-            btMediaLinkActive = btMediaLinkActive,
-            selfDefeatingLatched = selfDefeatingLatched,
-        )
-        if (!acquire) {
-            AppLog.i(
-                "AapAudio: reclaim skipped after BT media release " +
-                    "(mode=$mode, bluetoothMedia=$btMediaLinkActive, latched=$selfDefeatingLatched)",
+            val btMediaLinkActive = BluetoothHelper.isA2dpMediaLinkActive(context)
+            val mode = playbackFocusModeForChannel(channel)
+            val acquire = PlaybackFocusPolicy.shouldAcquire(
+                mode = mode,
+                audioSinkEnabled = enableAudioSink,
+                isAudioChannel = true,
+                btMediaLinkActive = btMediaLinkActive,
+                selfDefeatingLatched = selfDefeatingLatched,
             )
-            return
+            if (!acquire) {
+                AppLog.i(
+                    "AapAudio: reclaim skipped after BT media release " +
+                        "(mode=$mode, bluetoothMedia=$btMediaLinkActive, latched=$selfDefeatingLatched)",
+                )
+                return@runOnFocusThread
+            }
+            AppLog.i(
+                "AapAudio: reclaiming transient system audio focus after BT media release " +
+                    "(${Channel.name(channel)}, mode=$mode)",
+            )
+            focusAcquiredAtMs = SystemClock.elapsedRealtime()
+            holdingPlaybackFocus = true
+            requestPlaybackFocus(channel)
         }
-        AppLog.i(
-            "AapAudio: reclaiming transient system audio focus after BT media release " +
-                "(${Channel.name(channel)}, mode=$mode)",
-        )
-        focusAcquiredAtMs = SystemClock.elapsedRealtime()
-        holdingPlaybackFocus = true
-        requestPlaybackFocus(channel)
     }
 
     fun releaseAllFocus() {
+        released = true
         assistantVoiceSessionActive = false
         assistantMicOpen = false
         releaseAssistantFocus()
         handler.removeCallbacks(musicBackCheck)
+        handler.removeCallbacks(speechIdleCheck)
         musicBeforeVoice = false
         AppLog.i("AapAudio: Releasing all audio focus.")
         pendingCarLoss?.let { handler.removeCallbacks(it) }
         pendingCarLoss = null
         synchronized(activeAudioChannels) { activeAudioChannels.clear() }
-        // The latch is a property of one connection, not of the head unit: re-arm it so a session
-        // that reconnects with Bluetooth off gets the car-radio behaviour back.
-        holdingPlaybackFocus = false
-        focusAcquiredAtMs = 0L
-        selfDefeatingStops = 0
-        selfDefeatingLatched = false
-        carFocus.clear()
-        audioFocusToken = null
-        playbackFocusToken = null
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { mediaAudioManager.abandonAudioFocusRequest(it) }
-            audioFocusRequest = null
-            speechFocusRequests.values.forEach { runCatching { audioManager.abandonAudioFocusRequest(it) } }
-            speechFocusRequests.clear()
-            audioFocusKind = null
-            playbackFocusRequest?.let { mediaAudioManager.abandonAudioFocusRequest(it) }
-            playbackFocusRequest = null
-        } else {
-            @Suppress("DEPRECATION")
-            legacyFocusListener?.let { mediaAudioManager.abandonAudioFocus(it) }
-            legacyFocusListener = null
-            @Suppress("DEPRECATION")
-            legacyPlaybackFocusListener?.let { mediaAudioManager.abandonAudioFocus(it) }
-            legacyPlaybackFocusListener = null
+        // Run actual abandon/cleanup on focusExecutor so it strictly follows any in-flight
+        // focus task and no subsequent task can acquire focus (released == true).
+        focusExecutor.execute {
+            releaseAssistantFocus()
+            holdingPlaybackFocus = false
+            focusAcquiredAtMs = 0L
+            selfDefeatingStops = 0
+            selfDefeatingLatched = false
+            carFocus.clear()
+            audioFocusToken = null
+            playbackFocusToken = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let {
+                    runCatching { mediaAudioManager.abandonAudioFocusRequest(it) }
+                    runCatching { audioManager.abandonAudioFocusRequest(it) }
+                }
+                audioFocusRequest = null
+                speechFocusRequests.values.forEach { runCatching { audioManager.abandonAudioFocusRequest(it) } }
+                speechFocusRequests.clear()
+                audioFocusKind = null
+                playbackFocusRequest?.let {
+                    runCatching { mediaAudioManager.abandonAudioFocusRequest(it) }
+                    runCatching { audioManager.abandonAudioFocusRequest(it) }
+                }
+                playbackFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                legacyFocusListener?.let {
+                    runCatching { mediaAudioManager.abandonAudioFocus(it) }
+                    runCatching { audioManager.abandonAudioFocus(it) }
+                }
+                legacyFocusListener = null
+                @Suppress("DEPRECATION")
+                legacyPlaybackFocusListener?.let {
+                    runCatching { mediaAudioManager.abandonAudioFocus(it) }
+                    runCatching { audioManager.abandonAudioFocus(it) }
+                }
+                legacyPlaybackFocusListener = null
+            }
         }
     }
 
@@ -578,13 +616,16 @@ internal class AapAudio(
         val gain = (1.0f + (offset / 100.0f)).coerceIn(0.0f, 3.0f)
 
         // Voice and Navigation benefit from lower latency. Cap the multiplier for those channels.
-        // MEDIA over Wi‑Fi also gets a DiPlay-style jitter start buffer (nav/speech stay immediate).
-        val effectiveMultiplier = if (channel == Channel.ID_AUD) {
-            audioLatencyMultiplier
-        } else {
-            audioLatencyMultiplier.coerceAtMost(4)
+        // On USB, media bypasses the Wi-Fi jitter buffer completely and uses multiplier 1 (~106 ms
+        // floor in AudioTrackWrapper, matching stock AllGo) for low A/V latency. On Wi-Fi,
+        // MediaAudioBuffer sizes the track so minBufferSize * 8 does not override the chosen preset.
+        val wireless = isWireless()
+        val effectiveMultiplier = when {
+            channel == Channel.ID_AUD && !wireless -> 1
+            channel == Channel.ID_AUD -> audioLatencyMultiplier.coerceAtMost(2)
+            else -> audioLatencyMultiplier.coerceAtMost(4)
         }
-        val jitterMs = if (channel == Channel.ID_AUD) {
+        val jitterMs = if (channel == Channel.ID_AUD && wireless) {
             MediaAudioBuffer.sanitize(mediaBufferMillis)
         } else {
             0
@@ -649,7 +690,7 @@ internal class AapAudio(
         armSpeechIdleCheck()
     }
 
-    private var speechLastActiveMs = 0L
+    @Volatile private var speechLastActiveMs = 0L
     private val speechIdleCheck = Runnable { checkSpeechIdle() }
 
     /**
@@ -677,16 +718,23 @@ internal class AapAudio(
             return
         }
         AppLog.i("AapAudio: no prompt audio for ${SPEECH_IDLE_RELEASE_MS / 1000}s - giving the guidance focus back")
-        speechFocusRequests.keys.toList().forEach { releaseSpeechFocus(it) }
-        if (guidanceHeld && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let {
-                runCatching { mediaAudioManager.abandonAudioFocusRequest(it) }
-                runCatching { audioManager.abandonAudioFocusRequest(it) }
+        runOnFocusThread {
+            // Re-check elapsed time on focusExecutor so a freshly acquired guidance/media focus
+            // cannot be abandoned by an idle check queued just before it.
+            if (SystemClock.elapsedRealtime() - speechLastActiveMs < SPEECH_IDLE_RELEASE_MS) return@runOnFocusThread
+            speechFocusRequests.keys.toList().forEach { releaseSpeechFocus(it) }
+            val stillGuidanceHeld = audioFocusRequest != null &&
+                (audioFocusKind == ProtocolFocusRoute.Kind.GUIDANCE || audioFocusKind == ProtocolFocusRoute.Kind.NOTIFICATION)
+            if (stillGuidanceHeld && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let {
+                    runCatching { mediaAudioManager.abandonAudioFocusRequest(it) }
+                    runCatching { audioManager.abandonAudioFocusRequest(it) }
+                }
+                audioFocusRequest = null
+                audioFocusKind = null
+                audioFocusToken?.let { carFocus.abandoned(it) }
+                audioFocusToken = null
             }
-            audioFocusRequest = null
-            audioFocusKind = null
-            audioFocusToken?.let { carFocus.abandoned(it) }
-            audioFocusToken = null
         }
     }
 
@@ -709,6 +757,7 @@ internal class AapAudio(
 
     @Synchronized
     private fun acquireAssistantAudioFocus(): Boolean {
+        if (released) return false
         if (assistantFocusGranted) return true
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
             !VoiceSessionPolicy.assistantAudioFocusWanted(com.evsuite.hardware.FirmwareInfo.getGeneration())) return false
@@ -825,10 +874,12 @@ internal class AapAudio(
                 AppLog.i("AapAudio: AA audio started (${Channel.name(channel)}) - assistant command with a muted answer, no car focus (#71)")
                 return
             }
-            if (audioFocusRequest != null && audioFocusKind != null && audioFocusKind != ProtocolFocusRoute.Kind.MEDIA) {
-                AppLog.i("AapAudio: AA audio started (${Channel.name(channel)}) - the phone's focus request already covers it")
-            } else {
-                requestSpeechFocus(channel)
+            runOnFocusThread {
+                if (audioFocusRequest != null && audioFocusKind != null && audioFocusKind != ProtocolFocusRoute.Kind.MEDIA) {
+                    AppLog.i("AapAudio: AA audio started (${Channel.name(channel)}) - the phone's focus request already covers it")
+                } else {
+                    requestSpeechFocus(channel)
+                }
             }
             return
         }
@@ -843,31 +894,33 @@ internal class AapAudio(
         }
         if (!wasEmpty) return
 
-        val btMediaLinkActive = BluetoothHelper.isA2dpMediaLinkActive(context)
-        val mode = PlaybackFocusPolicy.speechMode(
-            playbackFocusModeForChannel(channel), isSpeech = channel != Channel.ID_AUD)
-        val acquire = PlaybackFocusPolicy.shouldAcquire(
-                mode = mode,
-                audioSinkEnabled = enableAudioSink,
-                isAudioChannel = true,
-                btMediaLinkActive = btMediaLinkActive,
-                selfDefeatingLatched = selfDefeatingLatched)
+        runOnFocusThread {
+            val btMediaLinkActive = BluetoothHelper.isA2dpMediaLinkActive(context)
+            val mode = PlaybackFocusPolicy.speechMode(
+                playbackFocusModeForChannel(channel), isSpeech = channel != Channel.ID_AUD)
+            val acquire = PlaybackFocusPolicy.shouldAcquire(
+                    mode = mode,
+                    audioSinkEnabled = enableAudioSink,
+                    isAudioChannel = true,
+                    btMediaLinkActive = btMediaLinkActive,
+                    selfDefeatingLatched = selfDefeatingLatched)
 
-        if (!acquire) {
-            AppLog.i("AapAudio: AA audio started (${Channel.name(channel)}) - leaving system audio focus alone " +
-                    "(mode=$mode, bluetoothMedia=$btMediaLinkActive, latched=$selfDefeatingLatched)")
-            return
+            if (!acquire) {
+                AppLog.i("AapAudio: AA audio started (${Channel.name(channel)}) - leaving system audio focus alone " +
+                        "(mode=$mode, bluetoothMedia=$btMediaLinkActive, latched=$selfDefeatingLatched)")
+                return@runOnFocusThread
+            }
+
+            // Use GAIN_TRANSIENT, not GAIN: a permanent GAIN sends other players (e.g. the car
+            // radio) a permanent AUDIOFOCUS_LOSS, so they stop and do NOT resume when we later
+            // abandon focus. TRANSIENT sends AUDIOFOCUS_LOSS_TRANSIENT so they pause and resume
+            // once AA audio stops and we release focus.
+            AppLog.i("AapAudio: AA audio started (${Channel.name(channel)}) - acquiring transient system audio focus " +
+                    "(mode=$mode, bluetoothMedia=$btMediaLinkActive)")
+            focusAcquiredAtMs = SystemClock.elapsedRealtime()
+            holdingPlaybackFocus = true
+            requestPlaybackFocus(channel)
         }
-
-        // Use GAIN_TRANSIENT, not GAIN: a permanent GAIN sends other players (e.g. the car
-        // radio) a permanent AUDIOFOCUS_LOSS, so they stop and do NOT resume when we later
-        // abandon focus. TRANSIENT sends AUDIOFOCUS_LOSS_TRANSIENT so they pause and resume
-        // once AA audio stops and we release focus.
-        AppLog.i("AapAudio: AA audio started (${Channel.name(channel)}) - acquiring transient system audio focus " +
-                "(mode=$mode, bluetoothMedia=$btMediaLinkActive)")
-        focusAcquiredAtMs = SystemClock.elapsedRealtime()
-        holdingPlaybackFocus = true
-        requestPlaybackFocus(channel)
     }
 
     /**
@@ -882,7 +935,7 @@ internal class AapAudio(
         }
         if (!enableAudioSink || !Channel.isAudio(channel)) return
         if (channel != Channel.ID_AUD) {
-            releaseSpeechFocus(channel)
+            runOnFocusThread { releaseSpeechFocus(channel) }
             return
         }
 
@@ -890,13 +943,16 @@ internal class AapAudio(
             activeAudioChannels.remove(channel)
             activeAudioChannels.isEmpty()
         }
-        if (!nowEmpty || !holdingPlaybackFocus) return
+        if (!nowEmpty) return
 
-        noteStopWhileHoldingFocus(channel)
+        runOnFocusThread {
+            if (!holdingPlaybackFocus) return@runOnFocusThread
+            noteStopWhileHoldingFocus(channel)
 
-        AppLog.i("AapAudio: last AA audio channel stopped - releasing transient system audio focus")
-        holdingPlaybackFocus = false
-        releasePlaybackFocus()
+            AppLog.i("AapAudio: last AA audio channel stopped - releasing transient system audio focus")
+            holdingPlaybackFocus = false
+            releasePlaybackFocus()
+        }
     }
 
     /**
@@ -938,7 +994,7 @@ internal class AapAudio(
             (assistantFocusGranted || (track == null && assistantVoiceSessionActive && acquireAssistantAudioFocus()))
         if (track != null && track.assistantPlayback != assistantPlayback) {
             audioDecoder.stop(channel)
-            releaseSpeechFocus(channel)
+            runOnFocusThread { releaseSpeechFocus(channel) }
         }
         if (audioDecoder.getTrack(channel) == null) {
             startAudioTrack(channel, assistantPlayback)
@@ -980,5 +1036,10 @@ internal class AapAudio(
         private const val CAR_LOSS_DEBOUNCE_MS = 1_500L
         private const val SPEECH_IDLE_POLL_MS = 1_000L
         private const val SPEECH_IDLE_RELEASE_MS = 3_000L
+
+        private val focusExecutor: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "AapAudio-Focus").apply { isDaemon = true }
+            }
     }
 }

@@ -118,29 +118,42 @@ internal object SaicNavigationOutputs {
     @Volatile private var generalBinder: IBinder? = null
     @Volatile private var binding = false
     @Volatile private var disabled = false
+    @Volatile private var appContext: Context? = null
     private var sent: SaicGuidance? = null // only touched on the executor thread
-    private var failures = 0
-    private var scheduled = false
+    @Volatile private var failures = 0
+    @Volatile private var stopped = false
+    @Volatile private var tickFuture: java.util.concurrent.ScheduledFuture<*>? = null
 
     fun available(context: Context): Boolean =
         runCatching { context.packageManager.getPackageInfo(PACKAGE, 0) }.isSuccess
 
     @Synchronized fun start(context: Context) {
         if (!available(context)) return
+        stopped = false
+        appContext = context.applicationContext
         connect(context.applicationContext)
-        if (scheduled) return
-        scheduled = true
-        executor.scheduleWithFixedDelay(
+        if (tickFuture != null) return
+        tickFuture = executor.scheduleWithFixedDelay(
             { runCatching { tick() }.onFailure { AppLog.w("$TAG: tick failed: ${it.message}") } },
             1, 1, TimeUnit.SECONDS
         )
     }
 
-    fun update(value: SaicGuidance?) { latest.set(value) }
+    @Synchronized fun update(value: SaicGuidance?) {
+        if (stopped && value != null) return
+        latest.set(value)
+        // Re-arm poller if guidance resumes while active.
+        if (!stopped && value != null && tickFuture == null) {
+            appContext?.let { start(it) }
+        }
+    }
 
-    /** Ends guidance on the cluster: the closing calls go out right away. */
-    fun stop() {
+    /** Ends guidance on the cluster: the closing calls go out right away and the 1 Hz poller stops. */
+    @Synchronized fun stop() {
+        stopped = true
         latest.set(null)
+        tickFuture?.cancel(false)
+        tickFuture = null
         executor.execute { runCatching { tick() } }
     }
 

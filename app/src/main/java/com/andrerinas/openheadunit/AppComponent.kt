@@ -13,28 +13,29 @@ import com.andrerinas.openheadunit.utils.Settings
 class AppComponent(private val app: App) {
 
     val settings = Settings(app)
-    val videoDecoder = VideoDecoder(
-        settings,
-        DeviceMemoryProfile.readWithOverride(
-            app,
-            // Direct Boot can still reach here if a caller forces component creation early.
-            // Prefer measuring memory over crashing the process for a debug-only override.
-            try {
-                settings.debugForceMemoryProfile
-            } catch (_: IllegalStateException) {
-                null
-            }
+    val videoDecoder: VideoDecoder by lazy {
+        VideoDecoder(
+            settings,
+            DeviceMemoryProfile.readWithOverride(
+                app,
+                // Direct Boot can still reach here if a caller forces component creation early.
+                // Prefer measuring memory over crashing the process for a debug-only override.
+                try {
+                    settings.debugForceMemoryProfile
+                } catch (_: IllegalStateException) {
+                    null
+                }
+            )
         )
-    )
-    val audioDecoder = AudioDecoder()
+    }
+    val audioDecoder: AudioDecoder by lazy { AudioDecoder() }
 
     val notificationManager: NotificationManager
         get() = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     val wifiManager: WifiManager
         get() = app.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
-    val commManager = CommManager(app, settings, audioDecoder, videoDecoder)
+    val commManager: CommManager by lazy { CommManager(app, settings, audioDecoder, videoDecoder) }
 
-
-    val carKeysManager = CarKeysManager()
+    val carKeysManager: CarKeysManager by lazy { CarKeysManager() }
 }

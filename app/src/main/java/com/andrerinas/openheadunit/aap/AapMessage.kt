@@ -4,7 +4,7 @@ package com.andrerinas.openheadunit.aap
 import com.andrerinas.openheadunit.aap.protocol.Channel
 import com.andrerinas.openheadunit.aap.protocol.MsgType
 import com.google.protobuf.CodedOutputStream
-import com.google.protobuf.Message
+import com.google.protobuf.MessageLite
 
 open class AapMessage(
         internal val channel: Int,
@@ -14,17 +14,18 @@ open class AapMessage(
         internal val size: Int,
         val data: ByteArray) {
 
-    @JvmOverloads constructor(channel: Int, type: Int, proto: Message, buf: ByteArray = ByteArray(size(proto)))
+    @JvmOverloads constructor(channel: Int, type: Int, proto: MessageLite, buf: ByteArray = ByteArray(size(proto)))
             : this(channel, flags(channel, type), type, HEADER_SIZE + MsgType.SIZE, size(proto), buf) {
 
         val msgType = this.type
+        val protoSize = proto.serializedSize
         this.data[0] = channel.toByte()
         this.data[1] = flags
-        Utils.intToBytes(proto.serializedSize + MsgType.SIZE, 2, this.data)
+        Utils.intToBytes(protoSize + MsgType.SIZE, 2, this.data)
         this.data[4] = (msgType shr 8).toByte()
         this.data[5] = (msgType and 0xFF).toByte()
 
-        toByteArray(proto, this.data, HEADER_SIZE + MsgType.SIZE, proto.serializedSize)
+        toByteArray(proto, this.data, HEADER_SIZE + MsgType.SIZE, protoSize)
     }
 
     val isAudio: Boolean
@@ -90,12 +91,12 @@ open class AapMessage(
     }
 
 
-    internal fun <T : Message.Builder> parse(builder: T): T {
+    internal fun <T : MessageLite.Builder> parse(builder: T): T {
         builder.mergeFrom(this.data, this.dataOffset, this.size - this.dataOffset)
         return builder
     }
 
-    private fun toByteArray(msg: Message, data: ByteArray, offset: Int, length: Int) {
+    private fun toByteArray(msg: MessageLite, data: ByteArray, offset: Int, length: Int) {
         val output = CodedOutputStream.newInstance(data, offset, length)
         msg.writeTo(output)
         output.checkNoSpaceLeft()
@@ -104,7 +105,7 @@ open class AapMessage(
     companion object {
         const val HEADER_SIZE = 4
 
-        private fun size(proto: Message): Int {
+        private fun size(proto: MessageLite): Int {
             return proto.serializedSize + MsgType.SIZE + HEADER_SIZE
         }
 

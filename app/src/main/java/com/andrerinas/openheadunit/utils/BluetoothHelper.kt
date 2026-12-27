@@ -115,6 +115,14 @@ object BluetoothHelper {
     /** Hidden `BluetoothProfile.AVRCP_CONTROLLER` — factory media keys / pause over classic BT. */
     private const val PROFILE_AVRCP_CONTROLLER = 12
 
+    private val isConnectedMethod: java.lang.reflect.Method? by lazy {
+        try {
+            android.bluetooth.BluetoothDevice::class.java.getMethod("isConnected")
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * Paired devices the adapter currently reports as connected (via hidden
      * [BluetoothDevice.isConnected] when available). Empty when none are connected or the
@@ -125,11 +133,11 @@ object BluetoothHelper {
         val adapter = try { getBluetoothAdapter(context) } catch (_: Exception) { return emptyList() }
             ?: return emptyList()
         if (try { !adapter.isEnabled } catch (_: Exception) { false }) return emptyList()
+        val method = isConnectedMethod ?: return emptyList()
         val bonded = try { adapter.bondedDevices.orEmpty() } catch (_: Exception) { emptySet() }
         val connected = mutableListOf<android.bluetooth.BluetoothDevice>()
         for (device in bonded) {
             try {
-                val method = device.javaClass.getMethod("isConnected")
                 if ((method.invoke(device) as? Boolean) == true) connected.add(device)
             } catch (_: Exception) {
                 // Per-device state unavailable on this stack.
@@ -151,14 +159,16 @@ object BluetoothHelper {
         if (try { !adapter.isEnabled } catch (_: Exception) { false }) return false
 
         var readDeviceState = false
-        val bonded = try { adapter.bondedDevices.orEmpty() } catch (_: Exception) { emptySet() }
-        for (device in bonded) {
-            try {
-                val method = device.javaClass.getMethod("isConnected")
-                readDeviceState = true
-                if ((method.invoke(device) as? Boolean) == true) return true
-            } catch (_: Exception) {
-                // Fall through to the profile-wide check below.
+        val method = isConnectedMethod
+        if (method != null) {
+            val bonded = try { adapter.bondedDevices.orEmpty() } catch (_: Exception) { emptySet() }
+            for (device in bonded) {
+                try {
+                    readDeviceState = true
+                    if ((method.invoke(device) as? Boolean) == true) return true
+                } catch (_: Exception) {
+                    // Fall through to the profile-wide check below.
+                }
             }
         }
 
@@ -376,6 +386,7 @@ object BluetoothHelper {
                         val plan = handsFreeSwitchFor(connected.mapNotNull { it.address }, target.address)
                         if (!plan.connect) {
                             AppLog.i("BluetoothHelper: the car's hands-free already follows the Android Auto phone (#59)")
+                            runCatching { adapter.closeProfileProxy(profileId, proxy) }
                             return
                         }
                         for (other in connected) {

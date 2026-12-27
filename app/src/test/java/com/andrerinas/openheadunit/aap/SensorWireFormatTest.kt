@@ -5,8 +5,7 @@ import com.andrerinas.openheadunit.aap.protocol.messages.DrivingStatusEvent
 import com.andrerinas.openheadunit.aap.protocol.messages.LocationUpdateEvent
 import com.andrerinas.openheadunit.aap.protocol.messages.NightModeEvent
 import com.andrerinas.openheadunit.aap.protocol.proto.Sensors
-import com.google.protobuf.Message
-import com.google.protobuf.UnknownFieldSet
+import com.google.protobuf.MessageLite
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,15 +25,15 @@ import org.robolectric.annotation.ConscryptMode
 @Config(application = android.app.Application::class, sdk = [28])
 class SensorWireFormatTest {
 
-    private fun wire(message: Message): UnknownFieldSet = UnknownFieldSet.parseFrom(message.toByteArray())
+    private fun wire(message: MessageLite): WireFields = WireFields.parseFrom(message.toByteArray())
 
-    private fun sub(batch: UnknownFieldSet, field: Int): UnknownFieldSet =
-        UnknownFieldSet.parseFrom(batch.getField(field).lengthDelimitedList.single())
+    private fun sub(batch: WireFields, field: Int): WireFields =
+        WireFields.parseFrom(batch.getField(field).lengthDelimitedList.single())
 
-    private fun varint(set: UnknownFieldSet, field: Int): Long = set.getField(field).varintList.single()
+    private fun varint(set: WireFields, field: Int): Long = set.getField(field).varintList.single()
 
     /** A protobuf int32 varint holds a negative value as its 64-bit two's complement. */
-    private fun int32(set: UnknownFieldSet, field: Int): Int = varint(set, field).toInt()
+    private fun int32(set: WireFields, field: Int): Int = varint(set, field).toInt()
 
     @Test fun `speed is field 3, metres per second times 1000`() {
         val batch = wire(VehicleSensors.batch(90f, null, sendSpeed = true, sendGear = false)!!)

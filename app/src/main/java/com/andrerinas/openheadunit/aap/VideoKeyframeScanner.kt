@@ -41,6 +41,8 @@ object VideoKeyframeScanner {
      * keeps this off the profile on a path that runs per frame at 60fps.
      */
     private const val MAX_NAL_HEADERS_SCANNED = 8
+    /** Stop scanning a frame after this many bytes (matches CodecConfigScanner). */
+    private const val MAX_BYTES_SCANNED = 512
 
     /**
      * Whether the access unit in [data] between [offset] and [offset] + [size] contains a keyframe.
@@ -49,7 +51,7 @@ object VideoKeyframeScanner {
      */
     fun containsKeyframe(data: ByteArray, offset: Int, size: Int, isHevc: Boolean): Boolean {
         if (size < 4) return false
-        val end = (offset + size).coerceAtMost(data.size)
+        val end = (offset + size.coerceAtMost(MAX_BYTES_SCANNED)).coerceAtMost(data.size)
         var i = offset
         var headersSeen = 0
 

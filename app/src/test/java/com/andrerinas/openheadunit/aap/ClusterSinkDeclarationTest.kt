@@ -1,7 +1,7 @@
 package com.andrerinas.openheadunit.aap
 
 import com.andrerinas.openheadunit.aap.protocol.proto.Control
-import com.google.protobuf.UnknownFieldSet
+import com.andrerinas.openheadunit.aap.WireFields
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -24,12 +24,12 @@ class ClusterSinkDeclarationTest {
         layout: ClusterGeometry.Layout = ClusterGeometry.DEFAULT,
         theme: Long = ClusterSinkProbe.THEME_AUTOMATIC,
         density: Int = ClusterSinkProbe.DENSITY,
-    ): UnknownFieldSet {
+    ): WireFields {
         val services = mutableListOf<Control.Service>()
         ClusterSinkProbe.declare(services, enabled = true, nowMs = 0, layout = layout, theme = theme, density = density)
-        val service = UnknownFieldSet.parseFrom(services.first { it.id == ClusterSinkProbe.CHANNEL }.toByteArray())
+        val service = WireFields.parseFrom(services.first { it.id == ClusterSinkProbe.CHANNEL }.toByteArray())
         assertEquals(ClusterSinkProbe.CHANNEL.toLong(), service.getField(1).varintList.single())
-        return UnknownFieldSet.parseFrom(service.getField(3).lengthDelimitedList.single())
+        return WireFields.parseFrom(service.getField(3).lengthDelimitedList.single())
     }
 
     @Test fun `a cluster video sink with display id 1, no audio type and not marked for calls`() {
@@ -41,7 +41,7 @@ class ClusterSinkDeclarationTest {
     }
 
     @Test fun `the video configuration carries 1280x720, 30 fps, densities, viewing distance and a UI config`() {
-        val config = UnknownFieldSet.parseFrom(declared().getField(4).lengthDelimitedList.single())
+        val config = WireFields.parseFrom(declared().getField(4).lengthDelimitedList.single())
         assertEquals(2L, config.getField(1).varintList.single()) // 1280x720, aa-proxy-rs default
         assertEquals(2L, config.getField(2).varintList.single()) // 30 fps
         assertEquals(160L, config.getField(5).varintList.single()) // density
@@ -53,13 +53,13 @@ class ClusterSinkDeclarationTest {
     }
 
     private fun videoConfig(layout: ClusterGeometry.Layout, theme: Long = ClusterSinkProbe.THEME_AUTOMATIC) =
-        UnknownFieldSet.parseFrom(declared(layout, theme).getField(4).lengthDelimitedList.single())
+        WireFields.parseFrom(declared(layout, theme).getField(4).lengthDelimitedList.single())
 
-    private fun uiConfig(config: UnknownFieldSet) = UnknownFieldSet.parseFrom(config.getField(11).lengthDelimitedList.single())
+    private fun uiConfig(config: WireFields) = WireFields.parseFrom(config.getField(11).lengthDelimitedList.single())
 
     /** UiConfig.margins, an Insets message: 1 top, 2 bottom, 3 left, 4 right. */
-    private fun margins(config: UnknownFieldSet): List<Long> {
-        val insets = UnknownFieldSet.parseFrom(uiConfig(config).getField(1).lengthDelimitedList.single())
+    private fun margins(config: WireFields): List<Long> {
+        val insets = WireFields.parseFrom(uiConfig(config).getField(1).lengthDelimitedList.single())
         return (1..4).map { insets.getField(it).varintList.single() }
     }
 
@@ -149,7 +149,7 @@ class ClusterSinkDeclarationTest {
         val services = mutableListOf(main)
         ClusterSinkProbe.declare(services, enabled = true, nowMs = 0)
         assertEquals(listOf(2, ClusterSinkProbe.CHANNEL, ClusterSinkProbe.INPUT_CHANNEL), services.map { it.id })
-        val sink = UnknownFieldSet.parseFrom(UnknownFieldSet.parseFrom(services[0].toByteArray()).getField(3).lengthDelimitedList.single())
+        val sink = WireFields.parseFrom(WireFields.parseFrom(services[0].toByteArray()).getField(3).lengthDelimitedList.single())
         assertEquals(0L, sink.getField(6).varintList.single())
         assertEquals(0L, sink.getField(7).varintList.single())
     }
@@ -157,7 +157,7 @@ class ClusterSinkDeclarationTest {
     @Test fun `the cluster display has its own input source, d-pad keys on display 1`() {
         val services = mutableListOf<Control.Service>()
         ClusterSinkProbe.declare(services, enabled = true, nowMs = 0)
-        val input = UnknownFieldSet.parseFrom(UnknownFieldSet.parseFrom(
+        val input = WireFields.parseFrom(WireFields.parseFrom(
             services.first { it.id == ClusterSinkProbe.INPUT_CHANNEL }.toByteArray()).getField(4).lengthDelimitedList.single())
         assertEquals(1L, input.getField(5).varintList.single()) // display_id
         val keys = input.getField(1).let { f ->
@@ -170,7 +170,7 @@ class ClusterSinkDeclarationTest {
 
     /** #86: a smaller map on the cluster is a lower density, in both density fields. */
     @Test fun `the chosen density is declared in both density fields`() {
-        val config = UnknownFieldSet.parseFrom(declared(density = 120).getField(4).lengthDelimitedList.single())
+        val config = WireFields.parseFrom(declared(density = 120).getField(4).lengthDelimitedList.single())
         assertEquals(120L, config.getField(5).varintList.single())
         assertEquals(120L, config.getField(9).varintList.single())
     }

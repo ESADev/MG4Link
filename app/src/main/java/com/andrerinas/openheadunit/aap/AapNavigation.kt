@@ -23,14 +23,19 @@ class AapNavigation(
     }
 
     private val helper = AapNavigationHelper(context)
+    private val navLock = Any()
     private val snapshot = AapNavigationHelper.NavigationSnapshot()
     private val debounceHandler = Handler(Looper.getMainLooper())
     private var isBroadcastScheduled = false
     private var pendingNavEventType = NAV_EVENT_TYPE_TURN
 
     private val debouncedBroadcastEmitter = Runnable {
-        isBroadcastScheduled = false
-        send(pendingNavEventType)
+        val type = synchronized(navLock) {
+            isBroadcastScheduled = false
+            pendingNavEventType
+        }
+        if (!alive()) return@Runnable
+        send(type)
     }
 
     private val arrivalRefresh: ArrivalFigureRefresh = ArrivalFigureRefresh(
@@ -38,14 +43,19 @@ class AapNavigation(
         percent = { com.andrerinas.openheadunit.hud.ArrivalBattery.percent() },
         send = { send(NAV_EVENT_TYPE_CURRENT_POSITION) },
         following = {
-            (alive() && followsRoute(snapshot) && hasGuidance(snapshot)).also {
-                if (it) com.andrerinas.openheadunit.hud.ArrivalBattery.stillCurrent()
+            synchronized(navLock) {
+                (alive() && followsRoute(snapshot) && hasGuidance(snapshot)).also {
+                    if (it) com.andrerinas.openheadunit.hud.ArrivalBattery.stillCurrent()
+                }
             }
         },
     )
 
-    private fun send(navEventType: Int) =
-        arrivalRefresh.onSent(helper.sendFullNavigationBroadcast(snapshot, navEventType))
+    private fun send(navEventType: Int) {
+        if (!alive()) return
+        val sent = synchronized(navLock) { helper.sendFullNavigationBroadcast(snapshot, navEventType) }
+        arrivalRefresh.onSent(sent)
+    }
 
     private val lastLogged = HashMap<String, String>()
 
@@ -75,13 +85,16 @@ class AapNavigation(
         return true
     }
 
-    fun process(message: AapMessage): Boolean {
+    fun process(message: AapMessage): Boolean = synchronized(navLock) {
+        processLocked(message)
+    }
+
+    private fun processLocked(message: AapMessage): Boolean {
         if (message.channel != Channel.ID_NAV) return false
 
         return when (message.type) {
             NavigationStatus.MsgType.INSTRUMENT_CLUSTER_START_VALUE -> {
                 if (AppLog.LOG_DEBUG) AppLog.d("Nav: Instrument cluster start")
-                NavFieldProbe.reset()
                 clearAccumulatedData()
                 // Maps' forecast is the route's: it is kept through a reroute, not a new guidance.
                 com.andrerinas.openheadunit.vehicle.MapsEnergyForecast.clear()
@@ -98,7 +111,6 @@ class AapNavigation(
             NavigationStatus.MsgType.INSTRUMENT_CLUSTER_NAVIGATION_STATUS_VALUE -> {
                 try {
                     val status = message.parse(NavigationStatus.NavigationClusterStatus.newBuilder()).build()
-                    NavFieldProbe.check("status", status, helper.nowElapsedRealtimeMs())
                     if (AppLog.LOG_DEBUG) AppLog.d("Nav: Navigation status=${status.status}")
                     updateClusterStatus(status)
                     scheduleDebouncedBroadcast(NAV_EVENT_TYPE_STATUS)
@@ -111,7 +123,6 @@ class AapNavigation(
             NavigationStatus.MsgType.NEXTTURNDETAILS_VALUE -> {
                 try {
                     val detail = message.parse(NavigationStatus.NextTurnDetail.newBuilder()).buildPartial()
-                    NavFieldProbe.check("nextTurn", detail, helper.nowElapsedRealtimeMs())
                     logOnChange(
                         "legacy",
                         "nextTurn=${if (detail.hasNextTurn()) detail.nextTurn.name else "-"} " +
@@ -141,7 +152,6 @@ class AapNavigation(
             NavigationStatus.MsgType.NEXTTURNDISTANCEANDTIME_VALUE -> {
                 try {
                     val event = message.parse(NavigationStatus.NextTurnDistanceEvent.newBuilder()).buildPartial()
-                    NavFieldProbe.check("nextTurnDistance", event, helper.nowElapsedRealtimeMs())
                     snapshot.nextTurnDistance = AapNavigationHelper.TimedMessage(event, helper.nowElapsedRealtimeMs())
                     if (AppLog.LOG_DEBUG) {
                         AppLog.d(
@@ -160,7 +170,6 @@ class AapNavigation(
             NavigationStatus.MsgType.INSTRUMENT_CLUSTER_NAVIGATION_STATE_VALUE -> {
                 try {
                     val state = message.parse(NavigationStatus.NavigationState.newBuilder()).build()
-                    NavFieldProbe.check("state", state, helper.nowElapsedRealtimeMs())
                     val maneuver = state.stepsList.firstOrNull()?.takeIf { it.hasManeuver() }?.maneuver
                     logOnChange(
                         "state",
@@ -190,7 +199,6 @@ class AapNavigation(
             NavigationStatus.MsgType.INSTRUMENT_CLUSTER_NAVIGATION_CURRENT_POSITION_VALUE -> {
                 try {
                     val position = message.parse(NavigationStatus.NavigationCurrentPosition.newBuilder()).build()
-                    NavFieldProbe.check("position", position, helper.nowElapsedRealtimeMs())
                     snapshot.currentPosition = AapNavigationHelper.TimedMessage(position, helper.nowElapsedRealtimeMs())
                     // The distance and time to the next stop, for MG4Link's battery at arrival (#86, #92).
                     val nextStop = position.destinationDistancesList.firstOrNull()
@@ -232,10 +240,6 @@ class AapNavigation(
                 // Kinds only sent to head units that ask for a newer protocol version: the 0x8009
                 // route holds positions, so only the kind and the size are logged, never the content.
                 AppLog.i("Nav: unknown message 0x${message.type.toString(16)} size ${(message.size - message.dataOffset).coerceAtLeast(0)}")
-                // A message kind this app does not know at all (#86): all its fields are unknown ones.
-                runCatching { message.parse(com.google.protobuf.Empty.newBuilder()).buildPartial() }.getOrNull()?.let {
-                    NavFieldProbe.check("type ${message.type}", it, helper.nowElapsedRealtimeMs())
-                }
                 false
             }
         }
@@ -307,10 +311,15 @@ class AapNavigation(
         com.andrerinas.openheadunit.hud.SaicNavigationOutputs.update(guidance)
         // Guidance over: the cluster's advanced guidance goes with it.
         if (routeGuidance == null) com.andrerinas.openheadunit.hud.ClusterGuidance.clear()
-        pendingNavEventType = navEventType
-        if (isBroadcastScheduled) return
-        isBroadcastScheduled = true
-        debounceHandler.postDelayed(debouncedBroadcastEmitter, BROADCAST_DEBOUNCE_MS)
+        val shouldPost = synchronized(navLock) {
+            pendingNavEventType = navEventType
+            if (isBroadcastScheduled) false
+            else {
+                isBroadcastScheduled = true
+                true
+            }
+        }
+        if (shouldPost) debounceHandler.postDelayed(debouncedBroadcastEmitter, BROADCAST_DEBOUNCE_MS)
     }
 
     companion object {

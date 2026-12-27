@@ -411,6 +411,12 @@ class DaSettingsActivity : BaseActivity() {
                     phone.resolutionId = if (it == 1) compatibilityResolution else Settings.Resolution._1920x1080.id
                     phoneAppliesOnReconnect()
                 })
+            row(R.string.dset_video_fps, R.string.dset_video_fps_summary,
+                choices(listOf("30 fps", "60 fps"),
+                    if (phone.fpsLimit == 60) 1 else 0) {
+                    phone.fpsLimit = if (it == 1) 60 else 30
+                    phoneAppliesOnReconnect()
+                })
         }
         // The Standard's cluster (SWI69) has no picture link, so no media page to draw on.
         if (clusterPicture || phone.clusterMedia) {
@@ -585,10 +591,10 @@ class DaSettingsActivity : BaseActivity() {
                 settings.useAacAudio = !it
                 appliesOnReconnect()
             })
-            val buffers = listOf(500, 1000, 1500)
-            val buffer = buffers.indexOf(settings.mediaAudioBufferMillis).takeIf { it >= 0 } ?: 1
+            val buffers = listOf(200, 500, 1000, 1500)
+            val buffer = buffers.indexOf(settings.mediaAudioBufferMillis).takeIf { it >= 0 } ?: 2
             row(R.string.dset_buffer, R.string.dset_buffer_summary,
-                choices(listOf("0,5 s", "1 s", "1,5 s"), buffer) { settings.mediaAudioBufferMillis = buffers[it] })
+                choices(listOf("0,2 s", "0,5 s", "1 s", "1,5 s"), buffer) { settings.mediaAudioBufferMillis = buffers[it] })
         }
         // The voice that says other apps' commands to the phone's assistant (#71, #100): only for
         // the few apps that drive the assistant, so last, with the advanced options.
@@ -737,7 +743,7 @@ class DaSettingsActivity : BaseActivity() {
         // The extra map (#77) and, when on, where it shows and how. It shows on the cluster (not the
         // Standard's, SWI69) or in the tile another app lends (ProjectionTileService), MG4 Dash's or any
         // other's; with neither, nothing to set.
-        val tile = com.andrerinas.openheadunit.aap.ProjectionTileService.lenderInstalled(packageManager, packageName)
+        val tile = cachedTileLenderInstalled
         val cluster = phone.mapTarget == Settings.MAP_TARGET_CLUSTER
         val targetPossible = if (cluster) clusterPicture else tile
         if (clusterPicture || tile) {
@@ -1674,6 +1680,7 @@ class DaSettingsActivity : BaseActivity() {
         Thread {
             val moved = com.andrerinas.openheadunit.vehicle.TripRecorder.moveToUsb(this)
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 Toast.makeText(this,
                     if (moved == null) getString(R.string.trip_copy_failed)
                     else getString(R.string.trip_copied, moved.count) + "\n" + moved.folder,
@@ -1688,26 +1695,37 @@ class DaSettingsActivity : BaseActivity() {
      * often not the current one), which is where they have to end up to leave the car. Without a
      * stick, the current log is copied to Download/, keeping only the last few exported copies.
      */
+    private val cachedTileLenderInstalled: Boolean by lazy {
+        com.andrerinas.openheadunit.aap.ProjectionTileService.lenderInstalled(packageManager, packageName)
+    }
+
     private fun exportLogs() {
         val source = AppLog.currentLogFile ?: AppLog.lastLogFile
         if (source == null || !source.exists()) {
             Toast.makeText(this, R.string.dset_logs_none, Toast.LENGTH_LONG).show()
             return
         }
-        val recent = (source.parentFile?.listFiles { f -> f.isFile && f.name.endsWith(".txt") }.orEmpty().toList() + source)
-            .distinct().sortedByDescending { it.lastModified() }.take(5)
-        val onStick = com.andrerinas.openheadunit.utils.UsbStickExport.copyToStick(
-            this, recent.map { EXPORT_PREFIX + it.name to it })
-        val target = onStick ?: runCatching {
-            @Suppress("DEPRECATION")
-            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            File(dir, EXPORT_PREFIX + source.name).also {
-                source.copyTo(it, overwrite = true)
-                pruneExports(dir)
+        val appCtx = applicationContext
+        Thread({
+            val recent = (source.parentFile?.listFiles { f -> f.isFile && f.name.endsWith(".txt") }.orEmpty().toList() + source)
+                .distinct().sortedByDescending { it.lastModified() }.take(5)
+            val onStick = com.andrerinas.openheadunit.utils.UsbStickExport.copyToStick(
+                appCtx, recent.map { EXPORT_PREFIX + it.name to it })
+            val target = onStick ?: runCatching {
+                @Suppress("DEPRECATION")
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                File(dir, EXPORT_PREFIX + source.name).also {
+                    source.copyTo(it, overwrite = true)
+                    pruneExports(dir)
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this,
+                        getString(R.string.dset_logs_saved, (target ?: source).absolutePath), Toast.LENGTH_LONG).show()
+                }
             }
-        }.getOrNull()
-        Toast.makeText(this,
-            getString(R.string.dset_logs_saved, (target ?: source).absolutePath), Toast.LENGTH_LONG).show()
+        }, "DaSettings-ExportLogs").start()
     }
 
     /** Exported copies in [dir] beyond the newest [KEEP_EXPORTS] are deleted. */
@@ -1780,7 +1798,7 @@ class DaSettingsActivity : BaseActivity() {
                 .onFailure { AppLog.w("ConfigBackup: not saved: ${it.message}") }.getOrNull()
             val stick = com.andrerinas.openheadunit.utils.UsbStickExport.stickRoots(this).isNotEmpty()
             runOnUiThread {
-                if (isFinishing) return@runOnUiThread
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 when {
                     file != null -> showBackupSaved(file)
                     !stick -> Toast.makeText(this, R.string.backup_no_stick, Toast.LENGTH_LONG).show()
@@ -1808,7 +1826,7 @@ class DaSettingsActivity : BaseActivity() {
             val found = runCatching { com.andrerinas.openheadunit.utils.ConfigBackup.found(this) }
                 .onFailure { AppLog.w("ConfigBackup: not read: ${it.message}") }.getOrDefault(emptyList())
             val stick = com.andrerinas.openheadunit.utils.UsbStickExport.stickRoots(this).isNotEmpty()
-            runOnUiThread { if (!isFinishing) showBackups(found, stick) }
+            runOnUiThread { if (!isFinishing && !isDestroyed) showBackups(found, stick) }
         }.start()
     }
 
@@ -1902,36 +1920,38 @@ class DaSettingsActivity : BaseActivity() {
                               parts: Set<com.andrerinas.openheadunit.utils.ConfigBackup.Part>) {
         if (parts.isEmpty()) return
         val withSettings = com.andrerinas.openheadunit.utils.ConfigBackup.Part.SETTINGS in parts
-        // The dongle option holds the car's Bluetooth back while it is on: given back, then taken
-        // again if the settings have it on.
-        if (withSettings && settings.dongleBluetoothGuard) {
-            com.andrerinas.openheadunit.utils.DongleBluetoothGuard.onSettingChanged(this, false)
-        }
-        val outcome = runCatching { com.andrerinas.openheadunit.utils.ConfigBackup.restore(this, found.json, parts) }
-            .onFailure { AppLog.w("ConfigBackup: not restored: ${it.message}") }
-            .getOrDefault(com.andrerinas.openheadunit.utils.ConfigBackup.Outcome.PARTLY)
-        if (withSettings) {
-            // Whatever came of it, what keeps a copy of the settings follows them as they are now.
-            if (settings.dongleBluetoothGuard) com.andrerinas.openheadunit.utils.DongleBluetoothGuard.onSettingChanged(this, true)
-            Settings.syncAutoStartOnBootToDeviceStorage(this, Settings.startsWithCar(this))
-            Settings.syncAutoStartOnUsbToDeviceStorage(this, settings.autoStartOnUsb)
-            Settings.syncAutoStartBtMacsToDeviceStorage(this, settings.autoStartBluetoothDeviceMacs)
-            AppLog.init(settings, applicationContext)
-        }
-        if (outcome == com.andrerinas.openheadunit.utils.ConfigBackup.Outcome.NOT_READ) {
-            Toast.makeText(this, R.string.backup_restore_failed, Toast.LENGTH_LONG).show()
-            return
-        }
-        if (withSettings) {
-            appliesOnReconnect()
-            // With every option that records trips off, the trip under way goes, as when they are turned off.
-            learningOptionOff(false)
-        }
-        com.andrerinas.openheadunit.vehicle.Mg4EnergyProvider.refresh()
-        com.andrerinas.openheadunit.vehicle.Mg4EnergyReporter.resend()
-        val restored = outcome == com.andrerinas.openheadunit.utils.ConfigBackup.Outcome.RESTORED
-        Toast.makeText(this, if (restored) R.string.backup_restored else R.string.backup_restore_partly, Toast.LENGTH_LONG).show()
-        recreate()
+        val appCtx = applicationContext
+        Thread({
+            if (withSettings && settings.dongleBluetoothGuard) {
+                com.andrerinas.openheadunit.utils.DongleBluetoothGuard.onSettingChanged(appCtx, false)
+            }
+            val outcome = runCatching { com.andrerinas.openheadunit.utils.ConfigBackup.restore(appCtx, found.json, parts) }
+                .onFailure { AppLog.w("ConfigBackup: not restored: ${it.message}") }
+                .getOrDefault(com.andrerinas.openheadunit.utils.ConfigBackup.Outcome.PARTLY)
+            if (withSettings) {
+                if (settings.dongleBluetoothGuard) com.andrerinas.openheadunit.utils.DongleBluetoothGuard.onSettingChanged(appCtx, true)
+                Settings.syncAutoStartOnBootToDeviceStorage(appCtx, Settings.startsWithCar(appCtx))
+                Settings.syncAutoStartOnUsbToDeviceStorage(appCtx, settings.autoStartOnUsb)
+                Settings.syncAutoStartBtMacsToDeviceStorage(appCtx, settings.autoStartBluetoothDeviceMacs)
+                AppLog.init(settings, appCtx)
+            }
+            com.andrerinas.openheadunit.vehicle.Mg4EnergyProvider.refresh()
+            com.andrerinas.openheadunit.vehicle.Mg4EnergyReporter.resend()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (outcome == com.andrerinas.openheadunit.utils.ConfigBackup.Outcome.NOT_READ) {
+                    Toast.makeText(this, R.string.backup_restore_failed, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                if (withSettings) {
+                    appliesOnReconnect()
+                    learningOptionOff(false)
+                }
+                val restored = outcome == com.andrerinas.openheadunit.utils.ConfigBackup.Outcome.RESTORED
+                Toast.makeText(this, if (restored) R.string.backup_restored else R.string.backup_restore_partly, Toast.LENGTH_LONG).show()
+                recreate()
+            }
+        }, "DaSettings-RestoreBackup").start()
     }
 
     /** The warning shown before the experimental option to keep the car's Wi-Fi is turned on. */

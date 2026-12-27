@@ -158,8 +158,19 @@ internal class AapControlMedia(
             return if (aapTransport.isWireless) 12 else 16
         }
 
-        // Audio still benefits from a wider jitter window, especially on wireless.
-        return if (aapTransport.isWireless) 30 else 16
+        // Audio window: tight on USB for low A/V latency, scaled to the chosen Wi-Fi jitter buffer
+        // on MEDIA so the phone does not burst far ahead of what the speakers play.
+        if (!aapTransport.isWireless) {
+            return if (channel == Channel.ID_AUD) 4 else 8
+        }
+        if (channel == Channel.ID_AUD) {
+            return when {
+                aapTransport.settings.mediaAudioBufferMillis <= 250 -> 8
+                aapTransport.settings.mediaAudioBufferMillis <= 500 -> 16
+                else -> 30
+            }
+        }
+        return 30
     }
 
     private fun mediaSinkStopRequest(channel: Int): Int {
@@ -184,10 +195,14 @@ internal class AapControlMedia(
             AssistantCommand.onMicClosed()
             val openMs = VoiceSessionPolicy.micOpenDuration(micOpenedAtMs, android.os.SystemClock.elapsedRealtime())
             micOpenedAtMs = 0L
-            synchronized(micRecorder) { micRecorder.stop() }
-            if (VoiceSessionPolicy.phoneRefusedMic(openMs)) micRecorder.phoneClosedMicAtOnce(openMs)
             aapAudio.onAssistantMicClosed()
             sendMicResponse(Common.MessageStatus.STATUS_SUCCESS_VALUE)
+            // Never block the AAP poll thread waiting on synchronized(micRecorder) while MicStart
+            // is sleeping in CarVoicePath.enable(): serialize stop() on micExecutor right after start().
+            micExecutor.execute {
+                synchronized(micRecorder) { micRecorder.stop() }
+                if (VoiceSessionPolicy.phoneRefusedMic(openMs)) micRecorder.phoneClosedMicAtOnce(openMs)
+            }
             return 0
         }
         aapTransport.micOpened(micRequest.maxUnacked)
@@ -207,15 +222,15 @@ internal class AapControlMedia(
         // phone behind it while Gemini was opening the mic.
         sendMicResponse(Common.MessageStatus.STATUS_SUCCESS_VALUE)
         val generation = micGeneration.incrementAndGet()
-        Thread({
+        micExecutor.execute {
             synchronized(micRecorder) {
-                // A close that came in first wins: never start a recording nobody wants.
-                if (micGeneration.get() == generation) {
+                // A close or session teardown that came in first wins: never start a recording nobody wants.
+                if (!aapTransport.isQuit && micGeneration.get() == generation) {
                     val result = micRecorder.start()
                     AppLog.i("MicRecorder.start result=$result")
                 }
             }
-        }, "MicStart").start()
+        }
         return 0
     }
 
@@ -238,6 +253,11 @@ internal class AapControlMedia(
         private const val NATIVE_FOCUS_DEBOUNCE_MS = 5000L
         /** Number of NATIVE focus requests within the debounce window before stopping. */
         private const val MAX_NATIVE_FOCUS_RETRIES = 3
+
+        private val micExecutor: java.util.concurrent.ExecutorService =
+            java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "AapMicControl").apply { isDaemon = true }
+            }
     }
 }
 
@@ -381,7 +401,7 @@ internal class AapControlService(
         // among the car's paired phones by its label, its device name or its instance id, and move
         // the hands-free (and the car's idea of the Android Auto phone) to it.
         val deviceName = if (request.hasPhoneBrand()) request.phoneBrand else null
-        val instanceId = com.andrerinas.openheadunit.utils.PhoneIdentity.instanceId(request.unknownFields)
+        val instanceId = com.andrerinas.openheadunit.utils.PhoneIdentity.instanceId(request)
         // #90: this phone's own settings, before the screen is declared to it from them. It is known by
         // its Bluetooth address: the phone that took the wireless handshake, or over USB the paired
         // phone it matches; else by its instance id or name.
@@ -490,15 +510,20 @@ internal class AapControlService(
                     Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN_VALUE
             if (!isMedia && AssistantCommand.holdsCarFocus()) {
                 AppLog.i("Audio focus: assistant command with a muted answer - not asking the car (#71)")
-            } else if (aapAudio.shouldHonourProtocolFocusRequest(isRelease, isMedia)) {
+            } else {
+                val requestNumber = notification.request.number
                 val separate = settings.separateAudioStreams || settings.musicViaBluetooth
-                aapAudio.requestFocusChange(
-                    AudioConfigs.stream(channel, separate),
-                    notification.request.number,
-                    AudioManager.OnAudioFocusChangeListener {
-                        AppLog.i("System audio focus changed: $it ${systemFocusName[it]}")
-                    },
-                )
+                aapAudio.runOnFocusThread {
+                    if (aapAudio.shouldHonourProtocolFocusRequest(isRelease, isMedia)) {
+                        aapAudio.requestFocusChange(
+                            AudioConfigs.stream(channel, separate),
+                            requestNumber,
+                            AudioManager.OnAudioFocusChangeListener {
+                                AppLog.i("System audio focus changed: $it ${systemFocusName[it]}")
+                            },
+                        )
+                    }
+                }
             }
         } else {
             AppLog.i("Audio Sink disabled - skipping system audio focus request for channel ${Channel.name(channel)}")

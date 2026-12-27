@@ -3,13 +3,13 @@ package com.andrerinas.openheadunit.aap.protocol.messages
 import com.andrerinas.openheadunit.aap.AapMessage
 import com.andrerinas.openheadunit.aap.protocol.Channel
 import com.andrerinas.openheadunit.aap.protocol.proto.Sensors
-import com.google.protobuf.Message
+import com.google.protobuf.MessageLite
 
 class DrivingStatusEvent(status: Sensors.SensorBatch.DrivingStatusData.Status)
     : AapMessage(Channel.ID_SEN, Sensors.SensorsMsgType.SENSOR_EVENT_VALUE, makeProto(status)) {
 
     companion object {
-        internal fun makeProto(status: Sensors.SensorBatch.DrivingStatusData.Status): Message {
+        internal fun makeProto(status: Sensors.SensorBatch.DrivingStatusData.Status): MessageLite {
             return Sensors.SensorBatch.newBuilder()
                     .addDrivingStatus(Sensors.SensorBatch.DrivingStatusData.newBuilder()
                             .setStatus(status.number))

@@ -1,8 +1,9 @@
 package com.andrerinas.openheadunit.aap.protocol
 
+import com.andrerinas.openheadunit.aap.WireFields
 import com.andrerinas.openheadunit.aap.protocol.messages.UpdateUiConfigRequest
+import com.andrerinas.openheadunit.aap.protocol.proto.Control
 import com.andrerinas.openheadunit.aap.protocol.proto.Media
-import com.google.protobuf.UnknownFieldSet
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -11,7 +12,7 @@ class MainUiConfigTest {
 
     /** As the phone reads it: UiConfig field 5, the UI element 4 (Android Auto 18.1). */
     private fun wireElements(config: Media.UiConfig): List<Long> =
-        UnknownFieldSet.parseFrom(config.toByteArray()).getField(5).varintList
+        WireFields.parseFrom(config.toByteArray()).getField(5).varintList
 
     /** The picture's place in the frame, as the phone works it out from a UI config. */
     private fun area(config: Media.UiConfig, width: Int, height: Int) = listOf(
@@ -45,7 +46,15 @@ class MainUiConfigTest {
 
     @Test
     fun `it goes in video configuration field 11`() {
-        val field = MainUiConfig.videoConfigurationField(0, 360)
+        val vc = Control.Service.MediaSinkService.VideoConfiguration.newBuilder()
+            .setCodecResolution(Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1920x1080)
+            .setFrameRate(Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._60)
+            .setMarginWidth(0)
+            .setMarginHeight(360)
+            .setDensity(160)
+            .setUiConfig(MainUiConfig.fromVideoMargins(0, 360))
+            .build()
+        val field = WireFields.parseFrom(vc.toByteArray())
         val config = Media.UiConfig.parseFrom(field.getField(11).lengthDelimitedList.single())
         assertEquals(listOf(0, 180, 0, 180), listOf(config.margins.left, config.margins.top, config.margins.right, config.margins.bottom))
         assertEquals(listOf(Media.UiConfig.UiElement.UI_ELEMENT_NATIVE_UI_AFFORDANCE), config.nativeUiElementsList)

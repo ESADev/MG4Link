@@ -75,10 +75,9 @@ class AapTransport(
     internal val aapVideo: AapVideo
     internal var advertisedVideoResolutions: List<VideoResolution> = emptyList()
     private var sendThread: HandlerThread? = null
-    private var pollThread: HandlerThread? = null
     private val micRecorder: MicRecorder = MicRecorder(context)
     private val sessionIds = SparseIntArray(4)
-    private val startedSensors = HashSet<Int>(4)
+    private val startedSensors: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     private val droppedSensorEvents = HashMap<Int, Int>(4)
     private var lastSensorDropLogMs = 0L
     private val keyCodes = mutableMapOf<Int, Int>()
@@ -90,7 +89,7 @@ class AapTransport(
 
     val isWireless: Boolean
         get() = connection is com.andrerinas.openheadunit.connection.SocketAccessoryConnection
-    var ignoreNextStopRequest: Boolean = false
+    @Volatile var ignoreNextStopRequest: Boolean = false
     /** Why the last [startHandshake] failed, for callers that report it. */
     enum class HandshakeFailure {
         NONE,
@@ -119,41 +118,37 @@ class AapTransport(
     var onMediaPlaybackStarted: (() -> Unit)? = null
     var onSpeechEndedDuringMedia: (() -> Unit)? = null
     var onUpdateUiConfigReplyReceived: (() -> Unit)? = null
-    private var pollHandler: Handler? = null
-    private val pollHandlerCallback = Handler.Callback {
-        val readInstance = aapRead
-        if (readInstance == null) {
-            return@Callback false
-        }
-
-        val ret = readInstance.read()
-
-        if (ret < 0) {
-            AppLog.i("Quitting because ret < 0 ($ret)")
-            this.quit(clean = (ret == -2))
-            return@Callback true
-        }
-
-        pollHandler?.let {
-            if (!it.hasMessages(MSG_POLL)) {
-                it.sendEmptyMessage(MSG_POLL)
-            }
-        }
-
-        return@Callback true
-    }
-    private var sendHandler: Handler? = null
+    @Volatile private var pollRunning = false
+    @Volatile internal var isQuit = false
+    @Volatile private var pollThread: Thread? = null
+    @Volatile private var sendHandler: Handler? = null
     private var outbound: OutboundLink? = null
-    private val sendHandlerCallback = Handler.Callback {
-        this.sendEncryptedMessage(
-            data = it.obj as ByteArray,
-            length = it.arg2
-        )
-        return@Callback true
+    private val highPrioritySendQueue = java.util.concurrent.ConcurrentLinkedQueue<AapMessage>()
+    private val normalSendQueue = java.util.concurrent.ConcurrentLinkedQueue<AapMessage>()
+    private val sendDrainScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val sendDrainRunnable = Runnable {
+        sendDrainScheduled.set(false)
+        var highBurst = 0
+        while (true) {
+            val next = if (highBurst < HIGH_PRIORITY_BURST_LIMIT) {
+                highPrioritySendQueue.poll()?.also { highBurst++ }
+                    ?: normalSendQueue.poll()?.also { highBurst = 0 }
+            } else {
+                normalSendQueue.poll()?.also { highBurst = 0 }
+                    ?: highPrioritySendQueue.poll()
+            } ?: break
+            sendEncryptedMessage(next.data, next.size)
+        }
     }
+    private val sendHandlerCallback = Handler.Callback {
+        sendDrainRunnable.run()
+        true
+    }
+    private val mediaAckCache = android.util.SparseArray<MediaAck>(4)
+    private val mediaAckSessionCache = SparseIntArray(4)
 
     val isAlive: Boolean
-        get() = pollThread?.isAlive ?: false
+        get() = pollRunning && (pollThread?.isAlive == true)
 
     /**
      * When the phone last said anything at all, on any channel. Zero until it has.
@@ -413,7 +408,7 @@ class AapTransport(
 
     init {
         micRecorder.listener = this
-        aapAudio = AapAudio(audioDecoder, audioManager, settings, context)
+        aapAudio = AapAudio(audioDecoder, audioManager, settings, context, { this.isWireless })
         // Media chunks are acked as they leave their track, so the phone stays at most its
         // unacked window ahead of what is played (see AudioTrackWrapper.onChunkDone).
         audioDecoder.mediaAck = { channel -> sendMediaAck(channel) }
@@ -501,7 +496,10 @@ class AapTransport(
 
     internal fun quit(clean: Boolean = false) {
         // The read and send threads can both find the link dead at the same moment.
-        val cb = synchronized(quitLock) { onQuit.also { onQuit = null } } ?: return
+        val cb = synchronized(quitLock) {
+            isQuit = true
+            onQuit.also { onQuit = null }
+        } ?: return
 
         AppLog.i("AapTransport quitting (clean=$clean)")
         ClusterSinkProbe.logSummary(SystemClock.elapsedRealtime())
@@ -516,13 +514,37 @@ class AapTransport(
             }
         }
         bluetoothControl.close()
-        cb.invoke(clean)
-        micRecorder.stop()
-        micRecorder.listener = null
+        synchronized(micRecorder) {
+            micRecorder.stop()
+            micRecorder.listener = null
+        }
         sendHandler?.removeCallbacks(focusCycleGainRunnable)
         sendHandler?.removeCallbacks(unrepairedCheckRunnable)
-        pollThread?.quit()
+        sendHandler = null
+        pollRunning = false
+        pollThread?.interrupt()
+        // Close the underlying connection before joining pollThread so blocking socket/USB reads
+        // unblock immediately instead of stalling join(1000) and dispatching into released decoders.
+        runCatching { connection?.disconnect() }
+        highPrioritySendQueue.clear()
+        normalSendQueue.clear()
+        sendDrainScheduled.set(false)
+        synchronized(mediaAckCache) {
+            mediaAckCache.clear()
+            mediaAckSessionCache.clear()
+            sessionIds.clear()
+        }
         sendThread?.quit()
+
+        try {
+            // Don't join a thread from within itself — it would block for the full
+            // timeout since the thread can't finish while it's waiting for itself to finish.
+            if (Thread.currentThread() != pollThread) pollThread?.join(1000)
+            if (Thread.currentThread() != sendThread) sendThread?.join(1000)
+        } catch (e: InterruptedException) {
+            AppLog.e("Failed to join threads", e)
+        }
+
         aapAudio.releaseAllFocus()
         aapVideo.release()
 
@@ -535,21 +557,11 @@ class AapTransport(
         videoDecoder.onFrameDropped = null
         videoDecoder.onKeyframeObserved = null
 
-        try {
-            // Don't join a thread from within itself — it would block for the full
-            // timeout since the thread can't finish while it's waiting for itself to finish.
-            if (Thread.currentThread() != pollThread) pollThread?.join(1000)
-            if (Thread.currentThread() != sendThread) sendThread?.join(1000)
-        } catch (e: InterruptedException) {
-            AppLog.e("Failed to join threads", e)
-        }
-
         aapRead = null
         ssl.release()
-        pollHandler = null
-        sendHandler = null
         pollThread = null
         sendThread = null
+        cb.invoke(clean)
     }
 
     /**
@@ -561,6 +573,10 @@ class AapTransport(
      */
     internal fun startHandshake(connection: AccessoryConnection): Boolean {
         AppLog.i("Start Aap transport handshake for $connection")
+        synchronized(quitLock) { isQuit = false }
+        highPrioritySendQueue.clear()
+        normalSendQueue.clear()
+        sendDrainScheduled.set(false)
         this.connection = connection
         wasUserExit = false
         // This object outlives a session and is re-armed for the next one, so a stamp left by the
@@ -574,14 +590,6 @@ class AapTransport(
         sendHandler?.post { LegacyOptimizer.setHighPriority() }
         outbound = outboundLink(connection, sendThread!!, sendHandler!!)
 
-        pollThread = HandlerThread("AapTransport:Handler::Poll", Process.THREAD_PRIORITY_AUDIO)
-        pollThread!!.start()
-        pollHandler = Handler(pollThread!!.looper, pollHandlerCallback)
-        pollHandler?.post { LegacyOptimizer.setHighPriority() }
-
-        // No sleep needed here: Handler(thread.looper, ...) already blocks internally until the
-        // HandlerThread's Looper is ready (via HandlerThread.getLooper() → wait/notifyAll).
-
         if (!handshake(connection)) {
             quit()
             AppLog.e("Handshake failed")
@@ -592,27 +600,45 @@ class AapTransport(
     }
 
     /**
-     * Phase 2 of startup: creates [AapRead] and posts the first [MSG_POLL] to begin the
-     * inbound message loop.
+     * Phase 2 of startup: creates [AapRead] and starts the direct inbound poll loop thread.
      *
      * Must only be called after [startHandshake] has returned `true` **and** after the
      * projection surface has been set on the [VideoDecoder]. This guarantees that no video
      * frame is ever decoded before a render target exists.
      */
     internal fun startReading() {
-        AppLog.i("Start Aap transport read loop")
-        aapRead = AapRead.Factory.create(
-            connection!!,
-            this,
-            micRecorder,
-            aapAudio,
-            aapVideo,
-            settings,
-            context,
-            onAaMediaMetadata,
-            onAaPlaybackStatus
-        )
-        pollHandler?.sendEmptyMessage(MSG_POLL)
+        val readerThread = synchronized(quitLock) {
+            if (isQuit) return
+            val conn = connection ?: return
+            AppLog.i("Start Aap transport read loop")
+            aapRead = AapRead.Factory.create(
+                conn,
+                this,
+                micRecorder,
+                aapAudio,
+                aapVideo,
+                settings,
+                context,
+                onAaMediaMetadata,
+                onAaPlaybackStatus
+            )
+            pollRunning = true
+            Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+                LegacyOptimizer.setHighPriority()
+                while (pollRunning) {
+                    val readInstance = aapRead ?: break
+                    val ret = readInstance.read()
+                    if (ret < 0) {
+                        AppLog.i("Quitting because ret < 0 ($ret)")
+                        pollRunning = false
+                        this.quit(clean = (ret == -2))
+                        break
+                    }
+                }
+            }, "AapTransport:Poll").also { pollThread = it }
+        }
+        readerThread.start()
     }
 
     private fun handshake(connection: AccessoryConnection): Boolean {
@@ -867,6 +893,7 @@ class AapTransport(
     }
 
     fun send(message: AapMessage) {
+        if (isQuit) return
         val handler = sendHandler
         if (handler == null) {
             AppLog.i("Cannot send message, handler is null (quitting?)")
@@ -874,8 +901,16 @@ class AapTransport(
             if (AppLog.LOG_VERBOSE) {
                 AppLog.v(message.toString())
             }
-            val msg = handler.obtainMessage(MSG_SEND, 0, message.size, message.data)
-            handler.sendMessage(msg)
+            if (message.channel == Channel.ID_INP) {
+                highPrioritySendQueue.add(message)
+            } else {
+                normalSendQueue.add(message)
+            }
+            if (sendDrainScheduled.compareAndSet(false, true)) {
+                if (!handler.post(sendDrainRunnable)) {
+                    sendDrainScheduled.set(false)
+                }
+            }
         }
     }
 
@@ -887,11 +922,25 @@ class AapTransport(
     }
 
     internal fun sendMediaAck(channel: Int) {
-        send(MediaAck(channel, sessionIds.get(channel)))
+        val cached = synchronized(mediaAckCache) {
+            val sessionId = sessionIds.get(channel)
+            val existing = mediaAckCache.get(channel)
+            if (existing != null && mediaAckSessionCache.get(channel, Int.MIN_VALUE) == sessionId) {
+                existing
+            } else {
+                MediaAck(channel, sessionId).also {
+                    mediaAckCache.put(channel, it)
+                    mediaAckSessionCache.put(channel, sessionId)
+                }
+            }
+        }
+        send(cached)
     }
 
     internal fun setSessionId(channel: Int, sessionId: Int) {
-        sessionIds.put(channel, sessionId)
+        synchronized(mediaAckCache) {
+            sessionIds.put(channel, sessionId)
+        }
     }
 
     // Mic flow control, as AllGo's stack does: the phone names how many mic frames may be in flight
@@ -956,6 +1005,7 @@ class AapTransport(
     }
 
     companion object {
+        private const val HIGH_PRIORITY_BURST_LIMIT = 4
         private const val MSG_POLL = 1
         private const val MIC_PENDING_MAX = 32
         private const val MSG_SEND = 2

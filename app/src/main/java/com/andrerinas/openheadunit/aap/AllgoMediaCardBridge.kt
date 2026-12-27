@@ -21,10 +21,23 @@ import java.util.concurrent.Executors
  * and sends the phone's metadata, so the stock launcher shows them as it does for AllGo.
  * MG4 Dash reads DiAuto's own MediaSession and does not need this.
  */
-class AllgoMediaCardBridge(private val context: Context) {
+class AllgoMediaCardBridge(context: Context) {
 
-    private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "allgo-media-card") }
+    private val appContext = context.applicationContext
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "allgo-media-card").apply { isDaemon = true }
+    }
+    @Volatile private var closed = false
     @Volatile private var binder: IBinder? = null
+
+    private fun post(block: () -> Unit) {
+        if (closed || executor.isShutdown) return
+        try {
+            executor.execute(block)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Bridge closed concurrently with an in-flight callback.
+        }
+    }
     @Volatile private var bound = false
     @Volatile private var sessionActive = false
     @Volatile private var lastMetadata: Parcelled? = null
@@ -37,7 +50,7 @@ class AllgoMediaCardBridge(private val context: Context) {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             binder = service
             AppLog.i("AllgoMediaCard: connected to the AllGo media service")
-            executor.execute {
+            post {
                 if (sessionActive) sendSessionStatus(true)
                 lastMetadata?.let { send(TX_METADATA, it.write) }
                 lastPlaying?.let { sendPlayback(it, lastPositionSec) }
@@ -52,63 +65,82 @@ class AllgoMediaCardBridge(private val context: Context) {
 
     /** An Android Auto session is up: bind and tell the media service. */
     fun sessionStarted() {
-        sessionActive = true
-        if (!bound) {
-            bound = try {
-                context.bindService(
-                    Intent(ACTION_AAP).setComponent(COMPONENT), connection, Context.BIND_AUTO_CREATE,
-                )
-            } catch (e: Exception) {
-                AppLog.w("AllgoMediaCard: bind failed: ${e.message}")
-                false
+        post {
+            sessionActive = true
+            if (!bound) {
+                bound = try {
+                    appContext.bindService(
+                        Intent(ACTION_AAP).setComponent(COMPONENT), connection, Context.BIND_AUTO_CREATE,
+                    )
+                } catch (e: Exception) {
+                    AppLog.w("AllgoMediaCard: bind failed: ${e.message}")
+                    false
+                }
+                if (!bound) AppLog.i("AllgoMediaCard: AllGo media service not available")
             }
-            if (!bound) AppLog.i("AllgoMediaCard: AllGo media service not available")
+            sendSessionStatus(true)
         }
-        executor.execute { sendSessionStatus(true) }
     }
 
     fun sessionEnded() {
-        if (!sessionActive && !bound) return
-        sessionActive = false
-        lastMetadata = null
-        lastPlaying = null
-        executor.execute {
+        post {
+            if (!sessionActive && !bound) return@post
+            sessionActive = false
+            lastMetadata = null
+            lastPlaying = null
             sendSessionStatus(false)
             if (bound) {
-                runCatching { context.unbindService(connection) }
+                runCatching { appContext.unbindService(connection) }
                 bound = false
                 binder = null
             }
         }
     }
 
-    fun metadata(title: String, artist: String, album: String, art: Bitmap?, durationMs: Long) {
-        val artBytes = art?.let { bitmap ->
-            ByteArrayOutputStream().use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, ART_JPEG_QUALITY, out)
-                out.toByteArray()
-            }
-        } ?: ByteArray(0)
-        // RemoteUIMediaPlaybackMetadata: song, album, artist, albumArtLength, art, playlist, duration, rating.
-        val write: (Parcel) -> Unit = { p ->
-            p.writeString(title)
-            p.writeString(album)
-            p.writeString(artist)
-            p.writeInt(artBytes.size)
-            p.writeInt(artBytes.size)
-            p.writeByteArray(artBytes)
-            p.writeString(album)
-            p.writeInt(durationMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
-            p.writeInt(0)
+    fun close() {
+        runCatching {
+            sessionEnded()
+            closed = true
+            executor.shutdown()
         }
-        lastMetadata = Parcelled(write)
-        if (sessionActive) executor.execute { send(TX_METADATA, write) }
+    }
+
+    fun metadata(title: String, artist: String, album: String, art: Bitmap?, durationMs: Long) {
+        // Never compress JPEG on the Main Thread: run encoding and Binder transact on the bridge executor.
+        post {
+            if (!sessionActive) return@post
+            val artBytes = art?.takeIf { !it.isRecycled }?.let { bitmap ->
+                ByteArrayOutputStream().use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, ART_JPEG_QUALITY, out)
+                    out.toByteArray()
+                }
+            } ?: ByteArray(0)
+            // RemoteUIMediaPlaybackMetadata: song, album, artist, albumArtLength, art, playlist, duration, rating.
+            val write: (Parcel) -> Unit = { p ->
+                p.writeString(title)
+                p.writeString(album)
+                p.writeString(artist)
+                p.writeInt(artBytes.size)
+                p.writeInt(artBytes.size)
+                p.writeByteArray(artBytes)
+                p.writeString(album)
+                p.writeInt(durationMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
+                p.writeInt(0)
+            }
+            if (sessionActive) {
+                lastMetadata = Parcelled(write)
+                send(TX_METADATA, write)
+            }
+        }
     }
 
     fun playback(isPlaying: Boolean, positionSec: Int) {
-        lastPlaying = isPlaying
-        lastPositionSec = positionSec
-        if (sessionActive) executor.execute { sendPlayback(isPlaying, positionSec) }
+        post {
+            if (!sessionActive) return@post
+            lastPlaying = isPlaying
+            lastPositionSec = positionSec
+            sendPlayback(isPlaying, positionSec)
+        }
     }
 
     private fun sendPlayback(isPlaying: Boolean, positionSec: Int) {

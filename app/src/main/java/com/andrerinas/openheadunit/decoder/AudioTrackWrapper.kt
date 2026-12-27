@@ -56,14 +56,23 @@ class AudioTrackWrapper(
         private const val MIN_POOLED_AUDIO_BUFFER_SIZE = 4096
         private const val INPUT_BUFFER_POLL_MS = 100L
         private const val INPUT_BUFFER_WAIT_MAX_MS = 1_500L
+        /** Floor for wired USB media AudioTrack (~106 ms at 48 kHz stereo 16-bit, matching stock AllGo 0x5000). */
+        private const val USB_MEDIA_MIN_BUFFER_BYTES = 20_480
     }
 
     private val audioTrack: AudioTrack?
     private var decoder: MediaCodec? = null
     private var codecHandlerThread: HandlerThread? = null
     private val freeInputBuffers = LinkedBlockingQueue<Int>()
-    private val writeExecutor = Executors.newSingleThreadExecutor()
-    private val writeSemaphore = java.util.concurrent.Semaphore(3)
+    private val writeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            r.run()
+        }, "AudioAacWrite")
+    }
+    private val writeSemaphore = java.util.concurrent.Semaphore(
+        if (mediaBufferMillis == 0 && channelId == Channel.ID_AUD) 2 else 3
+    )
     private var equalizer: Equalizer? = null
 
     // Limit queue capacity to provide backpressure to the network thread if audio playback is slow
@@ -153,11 +162,17 @@ class AudioTrackWrapper(
         val room = samples * 3 + VoiceUpsampler.MAX_EXTRA
         if (upsampleOut.size < room) upsampleOut = ShortArray(room)
         if (upsampleBytes.size < room * 2) upsampleBytes = ByteArray(room * 2)
-        java.nio.ByteBuffer.wrap(buffer, 0, samples * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            .asShortBuffer().get(upsampleIn, 0, samples)
+        for (i in 0 until samples) {
+            val idx = i shl 1
+            upsampleIn[i] = ((buffer[idx].toInt() and 0xFF) or (buffer[idx + 1].toInt() shl 8)).toShort()
+        }
         val produced = upsampler.process(upsampleIn, samples, upsampleOut)
-        java.nio.ByteBuffer.wrap(upsampleBytes, 0, produced * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            .asShortBuffer().put(upsampleOut, 0, produced)
+        for (i in 0 until produced) {
+            val s = upsampleOut[i].toInt()
+            val idx = i shl 1
+            upsampleBytes[idx] = (s and 0xFF).toByte()
+            upsampleBytes[idx + 1] = ((s ushr 8) and 0xFF).toByte()
+        }
         return produced * 2
     }
 
@@ -202,7 +217,11 @@ class AudioTrackWrapper(
             if (mediaPlan != null && track != null) {
                 val capacity = runCatching { track.bufferSizeInFrames * bytesPerFrame }
                     .getOrDefault(mediaPlan.trackBufferBytes)
-                MediaAudioBuffer.startBytesFor(mediaPlan.startBytes, capacity, writeChunkBytes = 2048)
+                MediaAudioBuffer.startBytesFor(
+                    mediaPlan.startBytes,
+                    capacity,
+                    writeChunkBytes = if (isAac) 4096 else 2048,
+                )
             } else {
                 0
             }
@@ -275,16 +294,27 @@ class AudioTrackWrapper(
                                 outputBuffer.clear()
 
                                 writeSemaphore.acquire()
+                                if (!isRunning) {
+                                    audioBufferPool.recycle(chunk)
+                                    writeSemaphore.release()
+                                    codec.releaseOutputBuffer(index, false)
+                                    return
+                                }
                                 // Write to AudioTrack or Mixer using executor
-                                writeExecutor.submit {
-                                    try {
-                                        writeToTrack(chunk, size)
-                                    } catch (e: Exception) {
-                                        AppLog.e("Error writing decoded AAC to AudioTrack", e)
-                                    } finally {
-                                        audioBufferPool.recycle(chunk)
-                                        writeSemaphore.release()
+                                try {
+                                    writeExecutor.submit {
+                                        try {
+                                            if (isRunning) writeToTrack(chunk, size)
+                                        } catch (e: Exception) {
+                                            AppLog.e("Error writing decoded AAC to AudioTrack", e)
+                                        } finally {
+                                            audioBufferPool.recycle(chunk)
+                                            writeSemaphore.release()
+                                        }
                                     }
+                                } catch (e: java.util.concurrent.RejectedExecutionException) {
+                                    audioBufferPool.recycle(chunk)
+                                    writeSemaphore.release()
                                 }
                             }
                             codec.releaseOutputBuffer(index, false)
@@ -318,10 +348,15 @@ class AudioTrackWrapper(
             AppLog.i("AAC Decoder started for $sampleRate Hz, $channels channels (Async)")
         } catch (e: Exception) {
             AppLog.e("Failed to init AAC decoder", e)
+            runCatching { decoder?.release() }
+            decoder = null
+            runCatching { codecHandlerThread?.quitSafely() }
+            codecHandlerThread = null
         }
     }
 
     private fun writeToTrack(buffer: ByteArray, size: Int) {
+        if (!isRunning) return
         applyGain(buffer, size)
         val track = audioTrack ?: return
         if (android.os.SystemClock.elapsedRealtime() < silencedUntilMs) {
@@ -331,6 +366,7 @@ class AudioTrackWrapper(
         }
         val up = upsampler
         voiceClarity?.process(buffer, size)
+        if (!isRunning) return
         val result = if (up != null) {
             val bytes = upsample(buffer, size, up)
             track.write(upsampleBytes, 0, bytes)
@@ -343,11 +379,15 @@ class AudioTrackWrapper(
             if (!mediaPlaybackStarted) {
                 bytesWrittenBeforePlay += result
                 if (bytesWrittenBeforePlay >= mediaJitterStartBytes) {
-                    track.play()
-                    mediaPlaybackStarted = true
-                    AppLog.i(
-                        "Media audio jitter: play() after ${bytesWrittenBeforePlay}B buffered",
-                    )
+                    synchronized(trackLock) {
+                        if (isRunning && !mediaPlaybackStarted) {
+                            track.play()
+                            mediaPlaybackStarted = true
+                            AppLog.i(
+                                "Media audio jitter: play() after ${bytesWrittenBeforePlay}B buffered",
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -505,8 +545,12 @@ class AudioTrackWrapper(
             if (bitDepth == 16) AudioFormat.ENCODING_PCM_16BIT else AudioFormat.ENCODING_PCM_8BIT
 
         val minBufferSize = AudioTrack.getMinBufferSize(sampleRateInHz, channelConfig, dataFormat)
-        val multiplied = if (minBufferSize > 0) minBufferSize * multiplier else minBufferSize
-        val bufferSize = if (mediaTrackBytes > 0) maxOf(multiplied, mediaTrackBytes) else multiplied
+        val fallbackBytes = maxOf(sampleRateInHz * channelCount * (if (bitDepth == 16) 2 else 1) / 10, 4096)
+        val bufferSize = when {
+            mediaTrackBytes > 0 -> maxOf(if (minBufferSize > 0) minBufferSize * 2 else 0, mediaTrackBytes)
+            channelId == Channel.ID_AUD -> maxOf(if (minBufferSize > 0) minBufferSize * multiplier else 0, USB_MEDIA_MIN_BUFFER_BYTES)
+            else -> if (minBufferSize > 0) minBufferSize * multiplier else fallbackBytes
+        }
 
         AppLog.i("Audio stream: $stream buffer size: $bufferSize (min: $minBufferSize) sampleRateInHz: $sampleRateInHz channelCount: $channelCount")
 
@@ -624,7 +668,7 @@ class AudioTrackWrapper(
         try {
             data = obtainAudioBuffer(size)
             System.arraycopy(buffer, offset, data, 0, size)
-            val success = dataQueue.offer(AudioChunk(data, size), 5, TimeUnit.MILLISECONDS)
+            val success = dataQueue.offer(AudioChunk(data, size))
             if (!success) {
                 recycleAudioBuffer(data)
                 onChunkDone?.invoke()
@@ -647,19 +691,23 @@ class AudioTrackWrapper(
      * Drops the audio of the previous track still queued here and in the AudioTrack (about 1–2 s
      * with the Wi-Fi jitter buffer), so a skipped-to track is heard as soon as the phone sends it.
      */
+    private val trackLock = Any()
+
     fun flushForTrackChange() {
-        if (!isRunning) return
-        drainQueuedAudio()
-        val track = audioTrack ?: return
-        try {
-            if (mediaPlaybackStarted && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                track.pause()
-                track.flush()
-                track.play()
-                AppLog.i("AudioTrackWrapper: flushed the previous track's buffered audio")
+        synchronized(trackLock) {
+            if (!isRunning) return
+            drainQueuedAudio()
+            val track = audioTrack ?: return
+            try {
+                if (mediaPlaybackStarted && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                    track.pause()
+                    track.flush()
+                    track.play()
+                    AppLog.i("AudioTrackWrapper: flushed the previous track's buffered audio")
+                }
+            } catch (e: Exception) {
+                AppLog.w("AudioTrackWrapper: flush for track change failed: ${e.message}")
             }
-        } catch (e: Exception) {
-            AppLog.w("AudioTrackWrapper: flush for track change failed: ${e.message}")
         }
     }
 
@@ -699,64 +747,108 @@ class AudioTrackWrapper(
     }
 
     private fun cleanup() {
+        // Clear any stale interrupt flag left by stopPlayback() so awaitTermination() and
+        // voice/guidance drain are never aborted prematurely.
+        Thread.interrupted()
+        isRunning = false
         voiceCapture?.close()
+        upsampler?.close()
+        // Always drain queued audio so onChunkDone/MediaAck is never leaked on ID_AUD.
         drainQueuedAudio()
         audioBufferPool.clear()
 
-        // 1. Stop the decoder to stop producing new output buffers
-        try {
-            decoder?.stop()
-            decoder?.release()
+        if (channelId == Channel.ID_AUD) {
+            // For music (ID_AUD): pause+flush+stop AudioTrack FIRST to unblock any in-flight
+            // native track.write() on AudioAacWrite, release semaphore permits so AacCodecThread
+            // cannot deadlock in writeSemaphore.acquire(), then stop decoder and await executor
+            // termination before releasing AudioTrack.
+            synchronized(trackLock) {
+                val track = audioTrack
+                if (track != null) {
+                    try {
+                        track.pause()
+                        track.flush()
+                        track.stop()
+                    } catch (e: Exception) {
+                        AppLog.e("Error stopping music audio track", e)
+                    }
+                }
+            }
+            writeSemaphore.release(8)
+            val dec = decoder
             decoder = null
-        } catch (e: Exception) {
-            AppLog.e("Error releasing audio decoder", e)
-        }
+            if (dec != null) {
+                runCatching { dec.stop() }.onFailure { AppLog.e("Error stopping audio decoder", it) }
+                runCatching { dec.release() }.onFailure { AppLog.e("Error releasing audio decoder", it) }
+            }
+            writeExecutor.shutdownNow()
+            try {
+                writeExecutor.awaitTermination(500, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {}
+        } else {
+            // 1. Stop the decoder to stop producing new output buffers
+            writeSemaphore.release(8)
+            val dec = decoder
+            decoder = null
+            if (dec != null) {
+                runCatching { dec.stop() }.onFailure { AppLog.e("Error stopping audio decoder", it) }
+                runCatching { dec.release() }.onFailure { AppLog.e("Error releasing audio decoder", it) }
+            }
 
-        // 2. Wait for AAC writes that were already submitted to the executor
-        writeExecutor.shutdown()
-        try {
-            if (!writeExecutor.awaitTermination(1, TimeUnit.SECONDS)) {
-                AppLog.w("Audio write executor did not terminate in time")
+            // 2. Wait for AAC writes that were already submitted to the executor
+            writeExecutor.shutdown()
+            try {
+                if (!writeExecutor.awaitTermination(1, TimeUnit.SECONDS)) {
+                    AppLog.w("Audio write executor did not terminate in time")
+                    writeExecutor.shutdownNow()
+                    writeExecutor.awaitTermination(300, TimeUnit.MILLISECONDS)
+                }
+            } catch (e: InterruptedException) {
+                AppLog.w("Audio write executor interrupted during shutdown")
                 writeExecutor.shutdownNow()
             }
-        } catch (e: InterruptedException) {
-            AppLog.w("Audio write executor interrupted during shutdown")
-            writeExecutor.shutdownNow()
-        }
 
-        // 3. Gracefully stop the AudioTrack – stop() plays remaining buffer data
-        val track = audioTrack
-        if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-            try {
-                track.stop()
+            // 3. Stop the AudioTrack: voice/guidance (ID_AU1/ID_AU2) drains gracefully via stop()
+            // so the last syllable is never clipped.
+            val track = synchronized(trackLock) { audioTrack }
+            if (track != null && track.playState == AudioTrack.PLAYSTATE_PLAYING) {
+                try {
+                    track.stop()
 
-                // Wait for the AudioTrack hardware buffer to drain.
-                // Especially important on older devices (KitKat etc.).
-                var lastPos = -1
-                var stagnantCount = 0
-                val startTime = System.currentTimeMillis()
-                while (System.currentTimeMillis() - startTime < 2500) {
-                    val pos = track.playbackHeadPosition
-                    if (framesWritten > 0 && pos >= framesWritten) break
-                    if (pos == lastPos && pos > 0) {
-                        stagnantCount++
-                        if (stagnantCount >= 3) break
-                    } else {
-                        lastPos = pos
-                        stagnantCount = 0
+                    // Wait for the AudioTrack hardware buffer to drain.
+                    // Especially important on older devices (KitKat etc.).
+                    var lastPos = -1
+                    var stagnantCount = 0
+                    val startTime = System.currentTimeMillis()
+                    while (System.currentTimeMillis() - startTime < 2500) {
+                        val pos = track.playbackHeadPosition
+                        if (framesWritten > 0 && pos >= framesWritten) break
+                        if (pos == lastPos && pos > 0) {
+                            stagnantCount++
+                            if (stagnantCount >= 3) break
+                        } else {
+                            lastPos = pos
+                            stagnantCount = 0
+                        }
+                        Thread.sleep(100)
                     }
-                    Thread.sleep(100)
+                } catch (e: Exception) {
+                    AppLog.e("Error during audio track cleanup", e)
                 }
-            } catch (e: Exception) {
-                AppLog.e("Error during audio track cleanup", e)
             }
         }
 
-        // 4. Release the AudioTrack
-        try {
-            audioTrack?.release()
-        } catch (e: Exception) {
-            AppLog.e("Error releasing audio track", e)
+        // 4. Release Equalizer & AudioTrack
+        synchronized(trackLock) {
+            try {
+                equalizer?.release()
+                equalizer = null
+            } catch (_: Exception) {}
+            try {
+                audioTrack?.release()
+            } catch (e: Exception) {
+                AppLog.e("Error releasing audio track", e)
+            }
         }
 
         // 5. Clean up the codec handler thread

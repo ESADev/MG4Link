@@ -6,8 +6,8 @@ import android.os.Build
 import com.andrerinas.openheadunit.utils.AppLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.DataInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -16,8 +16,15 @@ import java.net.SocketTimeoutException
 
 class SocketAccessoryConnection(private val ip: String, private val port: Int, private val context: Context) : AccessoryConnection {
     private var output: OutputStream? = null
-    private var input: DataInputStream? = null
+    private var input: InputStream? = null
     private var transport: Socket
+    // Cache last applied SO_RCVTIMEO to avoid redundant setsockopt() syscalls per AAP packet.
+    private var lastSoTimeout: Int = -1
+    // Timeout-safe linear read-ahead buffer (avoids BufferedInputStream state corruption on timeout
+    // while cutting 4-byte header + body read() syscalls by 3-5x).
+    private val readBuf = ByteArray(READ_AHEAD_BUFFER_BYTES)
+    private var readBufPos = 0
+    private var readBufLen = 0
     // Only true for genuine Nearby tunnels, where the handshake's AA-16.4+ settle delay
     // and stale-byte drain must be skipped because every byte from the start matters.
     // Regular WirelessServer-accepted sockets (Hotspot/WiFi Direct/Headunit Server) and
@@ -35,7 +42,7 @@ class SocketAccessoryConnection(private val ip: String, private val port: Int, p
         // because connect() might not be called or might be bypassed.
         if (socket.isConnected) {
             try {
-                this.input = DataInputStream(socket.getInputStream())
+                this.input = socket.getInputStream()
                 this.output = socket.getOutputStream()
             } catch (e: IOException) {
                 AppLog.e("Failed to get streams from pre-connected socket", e)
@@ -61,28 +68,49 @@ class SocketAccessoryConnection(private val ip: String, private val port: Int, p
 
     override fun recvBlocking(buf: ByteArray, length: Int, timeout: Int, readFully: Boolean): Int {
         val inp = input ?: return -1
+        var totalRead = 0
         return try {
-            // Dynamically apply the caller's timeout so handshake (short timeouts)
-            // and streaming (long timeouts) both work correctly on the same socket.
-            try { transport.soTimeout = timeout } catch (_: Exception) {}
-            if (readFully) {
-                inp.readFully(buf, 0, length)
-                length
-            } else {
-                inp.read(buf, 0, length)
+            while (totalRead < length) {
+                val avail = readBufLen - readBufPos
+                if (avail > 0) {
+                    val toCopy = minOf(length - totalRead, avail)
+                    System.arraycopy(readBuf, readBufPos, buf, totalRead, toCopy)
+                    readBufPos += toCopy
+                    totalRead += toCopy
+                    if (totalRead >= length || !readFully) break
+                    continue
+                }
+
+                if (lastSoTimeout != timeout) {
+                    try {
+                        transport.soTimeout = timeout
+                        lastSoTimeout = timeout
+                    } catch (_: Exception) {}
+                }
+
+                // Read a chunk into our linear read-ahead buffer (or directly into buf if large).
+                if (!readFully && length >= readBuf.size) {
+                    val n = inp.read(buf, totalRead, length - totalRead)
+                    if (n < 0) return if (totalRead > 0) totalRead else -1
+                    totalRead += n
+                    break
+                } else {
+                    val n = inp.read(readBuf, 0, readBuf.size)
+                    if (n < 0) return if (totalRead > 0) totalRead else -1
+                    readBufPos = 0
+                    readBufLen = n
+                }
             }
+            totalRead
         } catch (e: SocketTimeoutException) {
-            // With raw DataInputStream (no BufferedInputStream), timeout during
-            // small reads (4-byte header) virtually never causes partial consumption.
-            // Let the caller decide if this is fatal based on context.
-            0
+            totalRead
         } catch (e: IOException) {
             -1
         }
     }
 
     override val isConnected: Boolean
-        get() = transport.isConnected
+        get() = transport.isConnected && !transport.isClosed
 
     override suspend fun connect(): Boolean = withContext(Dispatchers.IO) {
         try {
@@ -196,29 +224,31 @@ class SocketAccessoryConnection(private val ip: String, private val port: Int, p
             // power-save wakes, and bufferbloat. 1s was causing readFully to timeout
             // mid-header, desynchronizing the stream ("Failed to read full header").
             transport.soTimeout = 10000
+            lastSoTimeout = 10000
             applyLowLatencySocketOptions(beforeConnect = false)
-            // Raw DataInputStream — no BufferedInputStream wrapper.
-            // BufferedInputStream + readFully + timeout = internal buffer state corruption.
-            input = DataInputStream(transport.getInputStream())
+            readBufPos = 0
+            readBufLen = 0
+            input = transport.getInputStream()
             output = transport.getOutputStream()
             return@withContext true
         } catch (e: IOException) {
             AppLog.e(e)
+            try { transport.close() } catch (_: Exception) {}
             return@withContext false
         }
     }
 
     override fun disconnect() {
-        if (transport.isConnected) {
+        if (!transport.isClosed) {
             try {
                 transport.close()
             } catch (e: IOException) {
                 AppLog.e(e)
             }
-
         }
         input = null
         output = null
+        lastSoTimeout = -1
     }
 
     private fun applyLowLatencySocketOptions(beforeConnect: Boolean) {
@@ -245,6 +275,7 @@ class SocketAccessoryConnection(private val ip: String, private val port: Int, p
 
     companion object {
         private const val DEF_BUFFER_LENGTH = 131080
+        private const val READ_AHEAD_BUFFER_BYTES = 65536
         private const val LOW_LATENCY_SOCKET_BUFFER_BYTES = 256 * 1024
     }
 }

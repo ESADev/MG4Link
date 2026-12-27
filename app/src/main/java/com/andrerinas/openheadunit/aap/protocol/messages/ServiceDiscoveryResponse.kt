@@ -146,7 +146,7 @@ class ServiceDiscoveryResponse private constructor(proto: Control.ServiceDiscove
                             setDecoderAdditionalDepth(1)
                             setVideoCodecType(effectiveCodec)
                             // The same margins, and no Exit button from Android Auto (#105).
-                            mergeUnknownFields(MainUiConfig.videoConfigurationField(widthMargin, heightMargin))
+                            setUiConfig(MainUiConfig.fromVideoMargins(widthMargin, heightMargin))
                         })
                     }
                 }.build()

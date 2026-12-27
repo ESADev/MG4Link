@@ -58,8 +58,12 @@ object BluetoothLinkWatch {
         override fun onReceive(context: Context, intent: Intent) {
             val action = intent.action ?: return
             val what = profileActions[action] ?: return
-            // A playing-state change or a call is not a link change: logged, but it does not reset the wait.
-            if (!action.endsWith("PLAYING_STATE_CHANGED") && action != ACTION_CALL_CHANGED) lastChangeAtMs = SystemClock.elapsedRealtime()
+            // A playing-state change, a call, or background contacts/messages sync (PBAP/MAP) is
+            // not an audio-link change: logged, but it does not reset the handshake settle wait.
+            val nonAudioSync = action.contains(".pbapclient.") || action.contains(".mapmce.")
+            if (!action.endsWith("PLAYING_STATE_CHANGED") && action != ACTION_CALL_CHANGED && !nonAudioSync) {
+                lastChangeAtMs = SystemClock.elapsedRealtime()
+            }
             val device: BluetoothDevice? = try {
                 @Suppress("DEPRECATION")
                 intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)

@@ -57,9 +57,15 @@ class MapsEnergyForecastTest {
 
     @Test fun `a forecast of another quality, an old one sent again, is passed over`() {
         MapsEnergyForecast.onMessage(parse(real), 1_000)
-        val stale = NavigationStatus.VehicleEnergyForecast.newBuilder(parse(real)).apply {
-            forecastBuilder.setForecastQuality(2).energyAtNextStopBuilder.setArrivalBatteryEnergyWh(5_000)
-        }.build()
+        val base = parse(real)
+        val stale = NavigationStatus.VehicleEnergyForecast.newBuilder(base).setForecast(
+            NavigationStatus.EnergyForecast.newBuilder(base.forecast)
+                .setForecastQuality(2)
+                .setEnergyAtNextStop(
+                    NavigationStatus.EnergyAtDistance.newBuilder(base.forecast.energyAtNextStop)
+                        .setArrivalBatteryEnergyWh(5_000)
+                )
+        ).build()
         assertEquals(9_306, MapsEnergyForecast.onMessage(stale, 2_000)!!.nextStop!!.energyWh)
         assertEquals(1_000, MapsEnergyForecast.current(2_000)!!.atMs)
     }

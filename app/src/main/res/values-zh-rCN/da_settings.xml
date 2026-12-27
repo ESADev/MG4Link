@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">在 Android Auto 上从顶部下滑即可打开车辆的快捷设置（暖风等）。关闭：请改用 MG4 Dash 的快捷菜单。</string>
     <string name="dset_video_res">视频分辨率</string>
     <string name="dset_video_res_summary">如果 Android Auto 已连接但没有画面，请选择 720p。下次连接时生效。</string>
+    <string name="dset_video_fps">视频帧率</string>
+    <string name="dset_video_fps_summary">60 fps 画面更流畅（建议 USB 或 5 GHz Wi-Fi），但会占用更多手机性能和 Wi-Fi 带宽。下次连接时生效。</string>
 </resources>

@@ -73,6 +73,16 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
     private val topGestures = TopGestureRecognizer()
     private var carPullDownAtOpen = false
     private var mg4DashStripCached = false
+    private var mg4DashStripObserverRegistered = false
+    private val mg4DashStripObserver = object : android.database.ContentObserver(android.os.Handler(android.os.Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            mg4DashStripCached = mg4DashStripOn()
+        }
+    }
+    private var cachedFullscreenMode: Settings.FullscreenMode = Settings.FullscreenMode.IMMERSIVE
+    private var cachedStretchToFill: Boolean = false
+    private var cachedHudMirroring: Boolean = false
+    private var lastMenuPullMoveMs: Long = 0L
 
     // Activity-local override for fullscreen mode. If non-null, setFullscreen() will use this
     // instead of persisting to Settings. This keeps toggles local to the Activity lifecycle.
@@ -407,6 +417,10 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
             val needsAudioRestart = intent.getBooleanExtra(EXTRA_NEEDS_AUDIO_RESTART, false)
             val sensorRefresh = intent.getBooleanExtra(EXTRA_SENSOR_REFRESH, false)
             val applyFullscreen = intent.getBooleanExtra(EXTRA_APPLY_FULLSCREEN, false)
+
+            cachedFullscreenMode = settings.fullscreenMode
+            cachedStretchToFill = settings.stretchToFill
+            cachedHudMirroring = settings.hudMirroring
 
             if (needsViewRecreate) {
                 recreateProjectionView()
@@ -911,6 +925,10 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         performanceHandler.removeCallbacks(mapsModelOverlayRunnable)
         isForeground = false
         AppLog.i("AapProjectionActivity: onPause")
+        if (mg4DashStripObserverRegistered) {
+            runCatching { contentResolver.unregisterContentObserver(mg4DashStripObserver) }
+            mg4DashStripObserverRegistered = false
+        }
         com.allgo.app.androidauto.RelayState.screen(false)
         super.onPause()
         // Clear any activity-local fullscreen override when leaving the Activity so
@@ -942,6 +960,20 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         startMapsModelOverlay()
         super.onResume()
         mg4DashPresent = readMg4DashPresent()
+        mg4DashStripCached = mg4DashStripOn()
+        cachedFullscreenMode = settings.fullscreenMode
+        cachedStretchToFill = settings.stretchToFill
+        cachedHudMirroring = settings.hudMirroring
+        if (mg4DashPresent && !mg4DashStripObserverRegistered) {
+            runCatching {
+                contentResolver.registerContentObserver(
+                    android.provider.Settings.Global.getUriFor(Mg4DashContract.GLOBAL_SHORTCUTS_STRIP),
+                    false,
+                    mg4DashStripObserver
+                )
+                mg4DashStripObserverRegistered = true
+            }
+        }
         isForeground = true
         AppLog.i("AapProjectionActivity: onResume")
         reportImmersiveToMg4Dash()
@@ -1327,6 +1359,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
             if (currentEffective == Settings.FullscreenMode.IMMERSIVE) Settings.FullscreenMode.NAV_ONLY
             else Settings.FullscreenMode.IMMERSIVE
         settings.fullscreenMode = nextMode
+        cachedFullscreenMode = nextMode
         AppLog.i("Two-finger swipe: full screen $nextMode")
 
         val canHotResize =
@@ -1355,7 +1388,6 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
     private fun topOfScreenIsOurs() = !carPullDownAtOpen
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) mg4DashStripCached = mg4DashStripOn()
         val sample = TopGestureRecognizer.Sample(
             action = when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> TopGestureRecognizer.Action.DOWN
@@ -1382,11 +1414,19 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         )
         for (event in result.events) when (event.kind) {
             TopGestureRecognizer.Kind.MENU_PULL_BEGIN -> {
-                super.dispatchTouchEvent(MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL })
+                val cancelEv = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                try { super.dispatchTouchEvent(cancelEv) } finally { cancelEv.recycle() }
                 AppLog.i("One finger slide from the top: MG4 Dash's shortcuts menu")
+                lastMenuPullMoveMs = SystemClock.elapsedRealtime()
                 sendMenuPull("begin", event.dy)
             }
-            TopGestureRecognizer.Kind.MENU_PULL_MOVE -> sendMenuPull("move", event.dy)
+            TopGestureRecognizer.Kind.MENU_PULL_MOVE -> {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastMenuPullMoveMs >= 20L) {
+                    lastMenuPullMoveMs = now
+                    sendMenuPull("move", event.dy)
+                }
+            }
             TopGestureRecognizer.Kind.MENU_PULL_END -> sendMenuPull("end", event.dy)
             TopGestureRecognizer.Kind.MENU_PULL_CANCEL -> sendMenuPull("cancel", 0f)
             TopGestureRecognizer.Kind.HOME -> {
@@ -1560,7 +1600,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         }
 
         val view = projectionView as View
-        val effectiveFullscreenMode = activityFullscreenOverride ?: settings.fullscreenMode
+        val effectiveFullscreenMode = activityFullscreenOverride ?: cachedFullscreenMode
         val measuredTouchSurfaceEnabled = effectiveFullscreenMode == Settings.FullscreenMode.IMMERSIVE
         val overlay = touchOverlayView
         val viewW = if (measuredTouchSurfaceEnabled) {
@@ -1587,10 +1627,11 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         // is inverted (True = Aspect Ratio Centered, False = Stretched to Screen).
         // We adjust the touch mapping to match this visual reality.
         val isStretch = if (HeadUnitScreenConfig.forcedScale) {
-            !settings.stretchToFill
+            !cachedStretchToFill
         } else {
-            settings.stretchToFill
+            cachedStretchToFill
         }
+        val hudMirroring = cachedHudMirroring
 
         val pointerData = mutableListOf<Triple<Int, Int, Int>>()
         repeat(event.pointerCount) { pointerIndex ->
@@ -1606,13 +1647,13 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
                     marginWidth = marginW,
                     marginHeight = marginH,
                     stretchToFill = isStretch,
-                    hudMirroring = settings.hudMirroring
+                    hudMirroring = hudMirroring
                 )
 
                 pointerData.add(Triple(pointerId, corrected.x, corrected.y))
             } else {
                 val rawPx = event.getX(pointerIndex)
-                val px = if (settings.hudMirroring) (viewW - rawPx) else rawPx
+                val px = if (hudMirroring) (viewW - rawPx) else rawPx
                 val py = event.getY(pointerIndex)
 
                 val videoX: Float

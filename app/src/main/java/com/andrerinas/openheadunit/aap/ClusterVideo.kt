@@ -21,6 +21,7 @@ import java.nio.ByteBuffer
  * ([VideoFragmentAssembler]); frames are rendered by an output thread as they come.
  */
 object ClusterVideo {
+    private const val INITIAL_FRAME_BYTES = 256 * 1024
     private const val MAX_FRAME_BYTES = 2 * 1024 * 1024
 
     /** The cluster map's corner radius, in the 260 px map's pixels (#86), as the testers chose it. */
@@ -31,21 +32,32 @@ object ClusterVideo {
      * narrower than it is; wider, it would reach into Maps' own panels (#116).
      */
     const val CLUSTER_FADE = 16f
-    private const val TIMEOUT_US = 10_000L
+    private const val INPUT_TIMEOUT_US = 10_000L
+    private const val OUTPUT_TIMEOUT_US = 100_000L
+    private const val FEED_QUEUE_CAPACITY = 8
+
+    private class PendingClusterFrame(val data: ByteArray, val config: Boolean, val generation: Int)
 
     private val lock = Any()
+    private val tileLock = Any()
+    private val reassemblyLock = Any()
     private val assembler = VideoFragmentAssembler()
-    private val frame = ByteBuffer.allocate(MAX_FRAME_BYTES)
+    private var frame: ByteBuffer? = null
+    private val feedQueue = ArrayDeque<PendingClusterFrame>(FEED_QUEUE_CAPACITY)
+    @Volatile private var feedThread: Thread? = null
+    @Volatile private var feedRunning = false
+    @Volatile private var stoppingCount = 0
+    @Volatile private var feedGeneration = 0
 
     private var codec: MediaCodec? = null
     private var outputThread: Thread? = null
     @Volatile private var running = false
     private var width = 0
     private var height = 0
-    private var layout: ClusterGeometry.Layout? = null
+    @Volatile private var layout: ClusterGeometry.Layout? = null
     private var tile: Surface? = null
     /** Copies the phone's picture out of the codec frame into the tile; lives as long as the decoder. */
-    private var blit: ClusterBlit? = null
+    @Volatile private var blit: ClusterBlit? = null
     /** Only when the copy could not be set up: the stream is then decoded into nothing. */
     private var idleTexture: SurfaceTexture? = null
     private var idleSurface: Surface? = null
@@ -79,7 +91,14 @@ object ClusterVideo {
      */
     fun declared(layout: ClusterGeometry.Layout) = synchronized(lock) {
         stopLocked()
+        synchronized(feedLock) {
+            feedGeneration++
+            feedQueue.clear()
+        }
         ranThisSession = false
+        failures = 0
+        retryAfterMs = 0L
+        useSoftware = false
         codecConfig = null
         width = layout.codecWidth
         height = layout.codecHeight
@@ -87,17 +106,17 @@ object ClusterVideo {
     }
 
     /** The layout the running copy was made for: what is really drawn. */
-    private var copyLayout: ClusterGeometry.Layout? = null
+    @Volatile private var copyLayout: ClusterGeometry.Layout? = null
 
     /** The size of the picture on the tile: the running copy's, else the one declared; or null. */
-    val picture: Pair<Int, Int>? get() = synchronized(lock) { (copyLayout ?: layout)?.let { it.contentWidth to it.contentHeight } }
+    val picture: Pair<Int, Int>? get() = (copyLayout ?: layout)?.let { it.contentWidth to it.contentHeight }
 
     /**
      * Lends the tile's surface, or takes it back with null. Returns at once, without waiting for
      * the phone: true when a picture is already decoded and goes on the surface right away. Taking
      * it back is synchronous: once this returns, nothing draws on the old surface.
      */
-    fun setTile(surface: Surface?): Boolean = synchronized(lock) {
+    fun setTile(surface: Surface?): Boolean = synchronized(tileLock) {
         if (surface === tile) return@synchronized surface != null && blit?.hasFrame == true
         val had = tile != null
         tile = surface
@@ -111,47 +130,128 @@ object ClusterVideo {
         }
     }
 
+    private fun frameBuf(): ByteBuffer =
+        frame ?: ByteBuffer.allocate(INITIAL_FRAME_BYTES).also { frame = it }
+
+    private fun ensureFrameCapacity(additionalBytes: Int): ByteBuffer? {
+        val current = frameBuf()
+        if (current.remaining() >= additionalBytes) return current
+        val needed = current.position() + additionalBytes
+        if (needed > MAX_FRAME_BYTES) return null
+        var cap = current.capacity()
+        while (cap < needed) cap *= 2
+        val grown = ByteBuffer.allocate(cap.coerceAtMost(MAX_FRAME_BYTES))
+        grown.put(current.array(), 0, current.position())
+        frame = grown
+        return grown
+    }
+
     /** One message of the cluster channel carrying video (codec config, frame or fragment). */
     fun process(message: AapMessage) {
         val buf = message.data
         val len = message.size
-        val decision = assembler.onMessage(
-            message.flags.toInt(),
-            startsAt(buf, VideoFragmentAssembler.OFFSET_TIMESTAMP_INDICATION, len),
-            startsAt(buf, VideoFragmentAssembler.OFFSET_MEDIA_INDICATION, len),
-        )
-        when (val action = decision.action) {
-            is VideoFragmentAssembler.Action.DecodeWhole -> {
-                frame.clear()
-                decode(buf, action.payloadOffset, len - action.payloadOffset,
-                    action.payloadOffset == VideoFragmentAssembler.OFFSET_MEDIA_INDICATION)
+        var readyData: ByteArray? = null
+        var readyConfig = false
+        synchronized(reassemblyLock) {
+            val decision = assembler.onMessage(
+                message.flags.toInt(),
+                startsAt(buf, VideoFragmentAssembler.OFFSET_TIMESTAMP_INDICATION, len),
+                startsAt(buf, VideoFragmentAssembler.OFFSET_MEDIA_INDICATION, len),
+            )
+            when (val action = decision.action) {
+                is VideoFragmentAssembler.Action.DecodeWhole -> {
+                    frame?.clear()
+                    val payloadLen = len - action.payloadOffset
+                    if (payloadLen > 0) {
+                        readyData = buf.copyOfRange(action.payloadOffset, len)
+                        readyConfig = action.payloadOffset == VideoFragmentAssembler.OFFSET_MEDIA_INDICATION
+                    }
+                }
+                is VideoFragmentAssembler.Action.BeginAssembly -> {
+                    frameBuf().clear()
+                    assemblingConfig = action.payloadOffset == VideoFragmentAssembler.OFFSET_MEDIA_INDICATION
+                    put(buf, action.payloadOffset, len - action.payloadOffset)
+                }
+                VideoFragmentAssembler.Action.Append -> put(buf, 0, len)
+                VideoFragmentAssembler.Action.AppendAndDecode -> {
+                    if (put(buf, 0, len)) {
+                        val f = frame
+                        if (f != null && f.position() > 0) {
+                            readyData = f.array().copyOfRange(0, f.position())
+                            readyConfig = assemblingConfig
+                        }
+                    }
+                    frame?.clear()
+                }
+                is VideoFragmentAssembler.Action.Discard -> Unit
             }
-            is VideoFragmentAssembler.Action.BeginAssembly -> {
-                frame.clear()
-                assemblingConfig = action.payloadOffset == VideoFragmentAssembler.OFFSET_MEDIA_INDICATION
-                put(buf, action.payloadOffset, len - action.payloadOffset)
-            }
-            VideoFragmentAssembler.Action.Append -> put(buf, 0, len)
-            VideoFragmentAssembler.Action.AppendAndDecode -> {
-                if (put(buf, 0, len)) decode(frame.array(), 0, frame.position(), assemblingConfig)
-                frame.clear()
-            }
-            is VideoFragmentAssembler.Action.Discard -> Unit
         }
+        val payload = readyData
+        if (payload != null) enqueueFrame(payload, readyConfig)
     }
 
     private fun put(buf: ByteArray, offset: Int, length: Int): Boolean {
-        if (length < 0 || frame.remaining() < length) {
-            frame.clear()
+        if (length < 0) return false
+        val target = ensureFrameCapacity(length)
+        if (target == null) {
+            frame?.clear()
             assembler.onOverflow()
             return false
         }
-        frame.put(buf, offset, length)
+        target.put(buf, offset, length)
         return true
     }
 
-    private fun decode(buf: ByteArray, offset: Int, length: Int, config: Boolean) = synchronized(lock) {
-        if (length <= 0) return@synchronized
+    private val feedLock = Object()
+
+    /**
+     * Hands a complete cluster frame off the AAP poll thread onto a dedicated feed thread so
+     * MediaCodec/EGL startup, dequeueInputBuffer(10 ms), and teardown never stall main video/audio.
+     */
+    private fun enqueueFrame(copy: ByteArray, config: Boolean) {
+        if (copy.isEmpty()) return
+        synchronized(feedLock) {
+            if (stoppingCount > 0) return
+            ensureFeedThreadLocked()
+            val item = PendingClusterFrame(copy, config, feedGeneration)
+            if (feedQueue.size >= FEED_QUEUE_CAPACITY) {
+                // Queue full: atomically drop oldest non-config frame while preserving SPS/PPS configs.
+                val dropIdx = feedQueue.indexOfFirst { !it.config }
+                if (dropIdx >= 0) feedQueue.removeAt(dropIdx) else feedQueue.removeFirst()
+            }
+            feedQueue.addLast(item)
+            feedLock.notifyAll()
+        }
+    }
+
+    private fun ensureFeedThreadLocked() {
+        val cur = feedThread
+        if (feedRunning && cur != null && cur.isAlive) return
+        feedRunning = true
+        lateinit var spawned: Thread
+        spawned = Thread({
+            while (true) {
+                val item = synchronized(feedLock) {
+                    if (!feedRunning || feedThread !== spawned) return@Thread
+                    if (feedQueue.isEmpty()) {
+                        try {
+                            feedLock.wait(200)
+                        } catch (_: InterruptedException) {
+                            return@Thread
+                        }
+                    }
+                    if (!feedRunning || feedThread !== spawned) return@Thread
+                    feedQueue.removeFirstOrNull()
+                } ?: continue
+                decode(item.data, 0, item.data.size, item.config, item.generation)
+            }
+        }, "cluster-feed")
+        feedThread = spawned
+        spawned.start()
+    }
+
+    private fun decode(buf: ByteArray, offset: Int, length: Int, config: Boolean, generation: Int) = synchronized(lock) {
+        if (length <= 0 || generation != feedGeneration || stoppingCount > 0) return@synchronized
         if (config) codecConfig = buf.copyOfRange(offset, offset + length)
         val current = codec ?: start() ?: return@synchronized
         try {
@@ -168,7 +268,7 @@ object ClusterVideo {
     }
 
     private fun queue(current: MediaCodec, buf: ByteArray, offset: Int, length: Int, config: Boolean) {
-        val index = current.dequeueInputBuffer(TIMEOUT_US)
+        val index = current.dequeueInputBuffer(INPUT_TIMEOUT_US)
         if (index < 0) return
         val input = current.getInputBuffer(index) ?: return
         input.clear()
@@ -198,7 +298,7 @@ object ClusterVideo {
             // The configuration first, or the decoder fails on the first frame.
             codecConfig?.let { runCatching { queue(created, it, 0, it.size, true) } }
             // A tile kept from before this decoder: it gets the picture as soon as there is one.
-            tile?.let { blit?.setOutput(it) }
+            synchronized(tileLock) { tile?.let { blit?.setOutput(it) } }
             Thread { onRunning?.invoke() }.start()
             created
         } catch (e: Exception) {
@@ -248,7 +348,7 @@ object ClusterVideo {
             )
             val input = created.start()
             if (input != null) {
-                blit = created
+                synchronized(tileLock) { blit = created }
                 copyLayout = l
                 return input
             }
@@ -263,8 +363,15 @@ object ClusterVideo {
 
     /** A fresh output for each decoder: one a released codec was connected to is refused (-19). */
     private fun releaseOutput() {
-        blit?.release()
-        blit = null
+        val toRelease = synchronized(tileLock) {
+            val cur = blit
+            // Detach the tile surface synchronously under tileLock so a concurrent setTile(null)
+            // never returns before drawing on the old surface has stopped.
+            cur?.clearOutput()
+            blit = null
+            cur
+        }
+        toRelease?.release()
         copyLayout = null
         runCatching { idleSurface?.release() }
         runCatching { idleTexture?.release() }
@@ -273,15 +380,29 @@ object ClusterVideo {
     }
 
     private fun drain(owner: MediaCodec) {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY)
         val info = MediaCodec.BufferInfo()
         while (running && codec === owner) {
-            val index = try { owner.dequeueOutputBuffer(info, TIMEOUT_US) } catch (e: Exception) { break }
+            var index = try { owner.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US) } catch (e: Exception) { break }
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val format = runCatching { owner.outputFormat }.getOrNull()
                 ClusterLog.i("decoder output ${format?.getInteger(MediaFormat.KEY_WIDTH)}x${format?.getInteger(MediaFormat.KEY_HEIGHT)}")
                 continue
             }
             if (index < 0) continue
+            // If multiple decoded frames are already queued, drop older ones so cluster latency stays minimal.
+            var skipped = 0
+            while (skipped < 8 && running && codec === owner) {
+                val next = try { owner.dequeueOutputBuffer(info, 0) } catch (_: Exception) { -1 }
+                if (next < 0) break
+                runCatching { owner.releaseOutputBuffer(index, false) }
+                index = next
+                skipped++
+            }
+            if (!running || codec !== owner) {
+                runCatching { owner.releaseOutputBuffer(index, false) }
+                break
+            }
             // Rendered into the copy's texture: the copy draws it on the tile and tells when it shows.
             runCatching { owner.releaseOutputBuffer(index, true) }
         }
@@ -310,13 +431,39 @@ object ClusterVideo {
     private const val SOFTWARE_AVC = "OMX.google.h264.decoder"
 
     /** The session ended: the decoder goes, the tile is kept for the next session. */
-    fun stop() = synchronized(lock) {
-        stopLocked()
-        ranThisSession = false
-        failures = 0
-        retryAfterMs = 0L
-        useSoftware = false
-        codecConfig = null
+    fun stop() {
+        val ft = synchronized(feedLock) {
+            stoppingCount++
+            feedGeneration++
+            feedRunning = false
+            feedQueue.clear()
+            feedLock.notifyAll()
+            val t = feedThread
+            feedThread = null
+            t
+        }
+        try {
+            ft?.interrupt()
+            if (ft != null && Thread.currentThread() !== ft) {
+                runCatching { ft.join(300) }
+            }
+            synchronized(lock) {
+                stopLocked()
+                synchronized(feedLock) { feedQueue.clear() }
+                synchronized(reassemblyLock) {
+                    assembler.reset()
+                    frame = null
+                    assemblingConfig = false
+                }
+                ranThisSession = false
+                failures = 0
+                retryAfterMs = 0L
+                useSoftware = false
+                codecConfig = null
+            }
+        } finally {
+            synchronized(feedLock) { stoppingCount-- }
+        }
     }
 
     private fun stopLocked() {
@@ -327,9 +474,13 @@ object ClusterVideo {
         }
         running = false
         codec = null
-        assembler.reset()
-        frame.clear()
-        runCatching { outputThread?.join(200) }
+        synchronized(reassemblyLock) {
+            assembler.reset()
+            frame?.clear()
+            assemblingConfig = false
+        }
+        outputThread?.interrupt()
+        runCatching { outputThread?.join(500) }
         outputThread = null
         runCatching { current.stop() }
         runCatching { current.release() }

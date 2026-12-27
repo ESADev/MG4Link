@@ -121,12 +121,16 @@ class CommManager(
     private val _scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** Cached answer of the Bluetooth media probe used by media-key routing, and when it was taken. */
-    private var btMediaLinkCached: Boolean? = null
-    private var btMediaLinkCheckedAt: Long? = null
+    @Volatile private var btMediaLinkCached: Boolean? = null
+    @Volatile private var btMediaLinkCheckedAt: Long? = null
     private val PAUSE_TAIL_FLUSH_MS = 400L
+    private val TRACK_SKIP_FLUSH_DELAY_MS = 250L
     /** How long music the phone keeps sending after a pause is held back. */
     private val PAUSE_SILENCE_MS = 6_000L
     private val BT_MEDIA_LINK_CACHE_MS = 2_000L
+    private val flushJobLock = Any()
+    private val skipFlushJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+    private val pauseFlushJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected())
 
@@ -571,16 +575,19 @@ class CommManager(
         }
 
         // 4. De-duplication: one press reaches us from several delivery paths at once.
-        val state = keyStates[logicalCode] ?: KeyDebouncePolicy.KeyState()
-        val decision = KeyDebouncePolicy.decide(
-            state = state,
-            isPress = isPress,
-            downTime = downTime,
-            isMediaKey = isMedia,
-            now = SystemClock.elapsedRealtime(),
-            fromCarKey = source == "carkey"
-        )
-        keyStates[logicalCode] = decision.state
+        val decision = synchronized(keyStates) {
+            val state = keyStates[logicalCode] ?: KeyDebouncePolicy.KeyState()
+            KeyDebouncePolicy.decide(
+                state = state,
+                isPress = isPress,
+                downTime = downTime,
+                isMediaKey = isMedia,
+                now = SystemClock.elapsedRealtime(),
+                fromCarKey = source == "carkey"
+            ).also {
+                keyStates[logicalCode] = it.state
+            }
+        }
 
         if (!decision.forward) {
             AppLog.v("CommManager: Dropping key $logicalCode (isPress=$isPress, src=$source) - ${decision.dropReason}")
@@ -594,7 +601,28 @@ class CommManager(
 
         AppLog.i("CommManager: TX Key -> AA=$logicalCode (isPress=$isPress) src=$source")
         _transport?.send(logicalCode, isPress)
-        if (isPress) cutBufferedAudioOnPause(logicalCode)
+        if (isPress) {
+            cutBufferedAudioOnPause(logicalCode)
+            scheduleTrackSkipFlush(logicalCode)
+        }
+    }
+
+    /**
+     * After next / previous from any source (steering wheel, MediaSession, remote), drops the old
+     * track's buffered audio once the phone has switched to the new track.
+     */
+    private fun scheduleTrackSkipFlush(keyCode: Int) {
+        if (settings.musicViaBluetooth) return
+        if (keyCode != KeyEvent.KEYCODE_MEDIA_NEXT && keyCode != KeyEvent.KEYCODE_MEDIA_PREVIOUS) return
+        val targetTrack = audioDecoder.getTrack(com.andrerinas.openheadunit.aap.protocol.Channel.ID_AUD) ?: return
+        synchronized(flushJobLock) {
+            val job = _scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                kotlinx.coroutines.delay(TRACK_SKIP_FLUSH_DELAY_MS)
+                targetTrack.flushForTrackChange()
+            }
+            skipFlushJob.getAndSet(job)?.cancel()
+            job.start()
+        }
     }
 
     /**
@@ -606,17 +634,25 @@ class CommManager(
         val track = audioDecoder.getTrack(com.andrerinas.openheadunit.aap.protocol.Channel.ID_AUD) ?: return
         // A toggle while the pause still holds the music back is a play.
         if (track.isSilenced() && (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)) {
-            track.unsilence()
+            synchronized(flushJobLock) {
+                pauseFlushJob.getAndSet(null)?.cancel()
+                track.unsilence()
+            }
             return
         }
         val pauses = keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE ||
             (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && track.isPlayingMusic())
         if (!pauses) return
-        track.silenceFor(PAUSE_SILENCE_MS)
-        track.flushForTrackChange()
-        _scope.launch {
-            kotlinx.coroutines.delay(PAUSE_TAIL_FLUSH_MS)
-            if (!track.isReceivingAudio()) track.flushForTrackChange()
+        synchronized(flushJobLock) {
+            track.silenceFor(PAUSE_SILENCE_MS)
+            val job = _scope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                if (!track.isSilenced()) return@launch
+                track.flushForTrackChange()
+                kotlinx.coroutines.delay(PAUSE_TAIL_FLUSH_MS)
+                if (track.isSilenced() && !track.isReceivingAudio()) track.flushForTrackChange()
+            }
+            pauseFlushJob.getAndSet(job)?.cancel()
+            job.start()
         }
     }
 
@@ -631,16 +667,23 @@ class CommManager(
      */
     private fun btMediaLinkForKeys(): Boolean? {
         val now = SystemClock.elapsedRealtime()
-        // Nullable rather than a zero stamp: a head unit that starts projecting seconds after boot
-        // has an elapsedRealtime small enough to look like a fresh cache entry.
-        btMediaLinkCheckedAt?.let { if (now - it < BT_MEDIA_LINK_CACHE_MS) return btMediaLinkCached }
+        val checkedAt = btMediaLinkCheckedAt
+        if (checkedAt != null && now - checkedAt < BT_MEDIA_LINK_CACHE_MS) return btMediaLinkCached
         btMediaLinkCheckedAt = now
-        val state = BluetoothHelper.a2dpMediaLinkState(context)
-        if (state != btMediaLinkCached) {
-            AppLog.i("CommManager: Bluetooth media link state for key routing: $state")
+        // Refresh Bluetooth A2DP state off the Main Thread to avoid Binder stalls on key press.
+        if (checkedAt == null) {
+            val state = BluetoothHelper.a2dpMediaLinkState(context)
             btMediaLinkCached = state
+            return state
         }
-        return state
+        _scope.launch(Dispatchers.IO) {
+            val state = BluetoothHelper.a2dpMediaLinkState(context)
+            if (state != btMediaLinkCached) {
+                AppLog.i("CommManager: Bluetooth media link state for key routing: $state")
+                btMediaLinkCached = state
+            }
+        }
+        return btMediaLinkCached
     }
 
     private fun isMediaKey(code: Int): Boolean {
@@ -787,6 +830,14 @@ class CommManager(
         audioDecoder.getTrack(com.andrerinas.openheadunit.aap.protocol.Channel.ID_AUD)?.flushForTrackChange()
     }
 
+    /** Clears any pending pause silence window on the media track (e.g. when playback resumes from touchscreen). */
+    fun unsilenceMedia() {
+        synchronized(flushJobLock) {
+            pauseFlushJob.getAndSet(null)?.cancel()
+            audioDecoder.getTrack(com.andrerinas.openheadunit.aap.protocol.Channel.ID_AUD)?.unsilence()
+        }
+    }
+
     /** See [com.andrerinas.openheadunit.aap.AapAudio.resumeFromUser]. */
     fun resumeAudioFromUser(): Boolean = _transport?.aapAudio?.resumeFromUser() == true
 
@@ -886,9 +937,13 @@ class CommManager(
         val connection = _connection
         _transport = null
         _connection = null
+        synchronized(flushJobLock) {
+            skipFlushJob.getAndSet(null)?.cancel()
+            pauseFlushJob.getAndSet(null)?.cancel()
+        }
         isPhoneHotspotSession = false
         com.andrerinas.openheadunit.vehicle.Mg4EnergyReporter.unbind(transport)
-        keyStates.clear()
+        synchronized(keyStates) { keyStates.clear() }
         btMediaLinkCached = null
         btMediaLinkCheckedAt = null
         // Counts frames over the whole session rather than reading lastFrameRenderedMs, which the

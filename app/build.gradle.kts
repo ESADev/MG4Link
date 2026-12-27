@@ -238,7 +238,7 @@ android {
 
 dependencies {
 
-    implementation("com.google.protobuf:protobuf-java:3.25.9")
+    implementation("com.google.protobuf:protobuf-javalite:3.25.9")
     implementation("androidx.activity:activity-ktx:1.8.2")
     implementation("androidx.fragment:fragment-ktx:1.6.2")
     implementation("androidx.media:media:1.6.0")
@@ -329,7 +329,7 @@ abstract class GenerateProtoJava : DefaultTask() {
         files.forEach { file ->
             exec.exec {
                 workingDir = dir
-                commandLine(exe.absolutePath, "--java_out=${out.absolutePath}", file)
+                commandLine(exe.absolutePath, "--java_out=lite:${out.absolutePath}", file)
             }
         }
     }

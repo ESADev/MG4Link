@@ -10,7 +10,7 @@ package com.andrerinas.openheadunit.decoder
  */
 object MediaAudioBuffer {
     const val DEFAULT_MILLIS = 1000
-    val presets = listOf(500, 750, DEFAULT_MILLIS, 1250, 1500)
+    val presets = listOf(200, 500, 750, DEFAULT_MILLIS, 1250, 1500)
 
     private const val HEADROOM_MILLIS = 200
     private const val MIN_TRACK_BUFFER_BYTES = 16 * 1024
@@ -32,9 +32,11 @@ object MediaAudioBuffer {
             startBytes = maxOf(minBufferBytes, MIN_START_BUFFER_BYTES),
         )
         if (!isMedia || mediaMillis <= 0) return lowLatency
+        val sanitized = sanitize(mediaMillis)
+        val headroom = if (sanitized < 500) 100 else HEADROOM_MILLIS
         val bytesPerSecond = sampleRate.toLong() * channels.coerceIn(1, 2) * 2
-        val start = (bytesPerSecond * sanitize(mediaMillis) / 1000).toInt()
-        val capacity = (bytesPerSecond * (sanitize(mediaMillis) + HEADROOM_MILLIS) / 1000).toInt()
+        val start = (bytesPerSecond * sanitized / 1000).toInt()
+        val capacity = (bytesPerSecond * (sanitized + headroom) / 1000).toInt()
         return Plan(
             trackBufferBytes = maxOf(capacity, lowLatency.trackBufferBytes),
             startBytes = maxOf(start, lowLatency.startBytes),

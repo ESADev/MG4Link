@@ -45,17 +45,23 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
                         pendingTlsData = messageData
                     }
 
-                    rxBuffer.clear()
-                    val data = ByteBuffer.wrap(pendingTlsData)
-                    val result = sslEngine.unwrap(data, rxBuffer)
-                    runDelegatedTasks(result, sslEngine)
+                    val (status, remainingBytes) = synchronized(this) {
+                        rxBuffer.clear()
+                        val data = ByteBuffer.wrap(pendingTlsData)
+                        val result = sslEngine.unwrap(data, rxBuffer)
+                        runDelegatedTasks(result, sslEngine)
+                        val rem = if (result.status == SSLEngineResult.Status.OK && data.hasRemaining()) {
+                            ByteArray(data.remaining()).also { data.get(it) }
+                        } else {
+                            ByteArray(0)
+                        }
+                        result.status to rem
+                    }
 
-                    when (result.status) {
+                    when (status) {
                         SSLEngineResult.Status.OK -> {
                             // Keep any unconsumed bytes (e.g. next TLS record already in the buffer).
-                            pendingTlsData = if (data.hasRemaining())
-                                ByteArray(data.remaining()).also { data.get(it) }
-                            else ByteArray(0)
+                            pendingTlsData = remainingBytes
                         }
                         SSLEngineResult.Status.BUFFER_UNDERFLOW -> {
                             // The current pendingTlsData doesn't contain a full TLS record.
@@ -67,7 +73,7 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
                             }
                         }
                         else -> {
-                            AppLog.e("SSL Handshake: unwrap failed with status ${result.status}")
+                            AppLog.e("SSL Handshake: unwrap failed with status $status")
                             return false
                         }
                     }
@@ -93,7 +99,7 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
             }
         }
         
-        val sessionId = sslEngine.session?.id
+        val sessionId = synchronized(this) { sslEngine.session?.id }
         if (sessionId != null && sessionId.isNotEmpty()) {
             AppLog.i("SSL handshake complete. Session id: ${android.util.Base64.encodeToString(sessionId, android.util.Base64.NO_WRAP)}")
         } else {
@@ -178,7 +184,9 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
         return true
     }
 
+    @Synchronized
     private fun prepare(): Int {
+        isUserDisconnect = false
         // Use a consistent (host, port) key so JSSE's ClientSessionContext can find and reuse
         // the session from the previous connection.  The values are arbitrary — they are never
         // used for DNS resolution; they just serve as the cache lookup key.
@@ -200,6 +208,7 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
         return 0
     }
 
+    @Synchronized
     override fun postHandshakeReset() {
         // Clear buffers. In this implementation, the buffers are re-created for each wrap/unwrap
         // operation (implicitly by ByteBuffer.wrap), but clearing them ensures no stale data.
@@ -211,10 +220,12 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
         // No-op for SSLEngine (garbage collection handles it)
     }
 
+    @Synchronized
     private fun getHandshakeStatus(): SSLEngineResult.HandshakeStatus {
         return sslEngine.handshakeStatus
     }
 
+    @Synchronized
     private fun runDelegatedTasks() {
         if (sslEngine.handshakeStatus === SSLEngineResult.HandshakeStatus.NEED_TASK) {
             var runnable: Runnable? = sslEngine.delegatedTask
@@ -229,6 +240,7 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
         }
     }
 
+    @Synchronized
     private fun handshakeRead(): ByteArray {
         txBuffer.clear()
         val result = sslEngine.wrap(emptyArray(), txBuffer)
@@ -239,6 +251,7 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
         return resultBuffer
     }
 
+    @Synchronized
     private fun handshakeWrite(start: Int, length: Int, buffer: ByteArray): Int {
         rxBuffer.clear()
         val receivedHandshakeData = ByteArray(length)
@@ -282,6 +295,10 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
 
     /** Reused wrapper, so the per-message allocation is zero rather than one small object. */
     private val plaintextHolder = ByteArrayWithLimit(ByteArray(0), 0)
+    /** Reused outbound ciphertext buffer & wrapper — safe because encrypt() is only called
+     *  from the single-threaded send loop, which writes the bytes synchronously before returning. */
+    private var ciphertextBuffer = ByteArray(0)
+    private val ciphertextHolder = ByteArrayWithLimit(ByteArray(0), 0)
 
     override fun decrypt(start: Int, length: Int, buffer: ByteArray): ByteArrayWithLimit? {
         // The status line is built under the lock but emitted outside it. encrypt() takes this same
@@ -354,10 +371,16 @@ class AapSslContext(keyManager: SingleKeyKeyManager): AapSsl {
                 val byteBuffer = ByteBuffer.wrap(buffer, offset, length)
                 val result = sslEngine.wrap(byteBuffer, txBuffer)
                 runDelegatedTasks(result, sslEngine)
-                val resultBuffer = ByteArray(result.bytesProduced() + offset)
+                val produced = result.bytesProduced()
+                val totalLen = produced + offset
+                if (ciphertextBuffer.size < totalLen) {
+                    ciphertextBuffer = ByteArray(totalLen)
+                }
                 txBuffer.flip()
-                txBuffer.get(resultBuffer, offset, result.bytesProduced())
-                return ByteArrayWithLimit(resultBuffer, resultBuffer.size)
+                txBuffer.get(ciphertextBuffer, offset, produced)
+                ciphertextHolder.data = ciphertextBuffer
+                ciphertextHolder.limit = totalLen
+                return ciphertextHolder
             } catch (e: Exception) {
                 AppLog.e("SSL Encrypt failed", e)
                 return null

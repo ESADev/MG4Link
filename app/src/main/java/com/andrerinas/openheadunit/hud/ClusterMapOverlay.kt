@@ -26,16 +26,14 @@ import com.andrerinas.openheadunit.utils.AppLog
 internal class ClusterMapOverlay(context: Context, private val enabled: () -> Boolean) {
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val thread = HandlerThread("cluster-map").also { it.start() }
-    private val io = Handler(thread.looper)
     private val displays = this.context.getSystemService(DisplayManager::class.java)
     private val power = this.context.getSystemService(PowerManager::class.java)
-    private val tabReader = ClusterTabReader(this.context)
 
     @Volatile private var tab: Int? = null
     @Volatile private var tabAtMs = 0L
     @Volatile private var gearRaw: Int? = null
     private var readPending = false
+    private var pollAcquired = false
     private var windows: WindowManager? = null
     private var view: SurfaceView? = null
     private var running = false
@@ -52,13 +50,29 @@ internal class ClusterMapOverlay(context: Context, private val enabled: () -> Bo
         running = false
         main.removeCallbacks(tick)
         hide()
+        releasePoll()
     }
 
     fun close() = main.post {
         running = false
         main.removeCallbacksAndMessages(null)
         hide()
-        io.post { tabReader.close(); thread.quitSafely() }
+        releasePoll()
+    }
+
+    private fun acquirePoll() {
+        if (!pollAcquired) {
+            pollAcquired = true
+            ClusterPollHub.acquire(context)
+        }
+    }
+
+    private fun releasePoll() {
+        readPending = false
+        if (pollAcquired) {
+            pollAcquired = false
+            ClusterPollHub.release()
+        }
     }
 
     private val tick: Runnable = object : Runnable { override fun run() = tickOnce(this) }
@@ -66,16 +80,26 @@ internal class ClusterMapOverlay(context: Context, private val enabled: () -> Bo
 
     private fun tickOnce(self: Runnable) {
         if (!running) return
+        if (!enabled() || !ClusterVideo.active) {
+            if (view != null) hide()
+            releasePoll()
+            main.postDelayed(self, IDLE_CHECK_MS)
+            return
+        }
+        acquirePoll()
         val now = SystemClock.elapsedRealtime()
         if (!readPending) {
             readPending = true
-            io.post {
-                tab = tabReader.read()?.also { tabAtMs = SystemClock.elapsedRealtime() }
-                gearRaw = runCatching { com.evsuite.hardware.EVHardware.getGearRaw() }.getOrNull()
+            val posted = ClusterPollHub.postIo(context) {
+                val snap = ClusterPollHub.readSnapshot(context)
+                tab = snap.tab
+                tabAtMs = snap.tabAtMs
+                gearRaw = snap.gearRaw
                 main.post { readPending = false }
             }
+            if (!posted) readPending = false
         }
-        val show = enabled() && !ClusterYield.active(ClusterYield.Page.NAVIGATION, now) && ClusterVideo.active && ClusterMapPolicy.visible(tab, now - tabAtMs, gearRaw,
+        val show = !ClusterYield.active(ClusterYield.Page.NAVIGATION, now) && ClusterVideo.active && ClusterMapPolicy.visible(tab, now - tabAtMs, gearRaw,
             power?.isInteractive != false)
         if (show && view == null) show() else if (!show && view != null) hide()
         main.postDelayed(self, TICK_MS)
@@ -141,6 +165,7 @@ internal class ClusterMapOverlay(context: Context, private val enabled: () -> Bo
 
     private companion object {
         const val TICK_MS = 250L
+        const val IDLE_CHECK_MS = 2_000L
     }
 }
 

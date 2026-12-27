@@ -15,11 +15,12 @@ internal class AapReadMultipleMessages(
         faultInjector: VideoFaultInjector? = null)
     : AapRead.Base(connection, ssl, handler, onVideoRunHoled, faultInjector) {
 
-    // Increase buffers to 4MB to handle large 1080p/4K/HEVC I-frames
-    private val fifo = ByteBuffer.allocate(4 * 1024 * 1024) 
+    // EncryptedHeader.enc_len is an unsigned 16-bit integer (max 65,535 bytes) and each USB
+    // read is <= 16 KB, drained immediately by processBulk(). A 256 KB FIFO leaves plenty of
+    // headroom while saving ~7.7 MB of standing heap, and decrypts directly from fifo.array().
+    private val fifo = ByteBuffer.allocate(256 * 1024)
     private val recvBuffer = ByteArray(Messages.DEF_BUFFER_LENGTH)
     private val recvHeader = AapMessageIncoming.EncryptedHeader()
-    private val msgBuffer = ByteArray(4 * 1024 * 1024) 
     private val skipBuffer = ByteArray(4)
 
     override fun doRead(connection: AccessoryConnection): Int {
@@ -46,19 +47,23 @@ internal class AapReadMultipleMessages(
 
         try {
             if (fifo.remaining() < size) {
-                AppLog.w("AapRead: FIFO overflow! Size: $size, Remaining: ${fifo.remaining()}. Clearing buffer.")
+                AppLog.e("AapRead: FIFO overflow! Size: $size, Remaining: ${fifo.remaining()}. Disconnecting.")
                 fifo.clear()
+                return -1
             }
             fifo.put(recvBuffer, 0, size)
-            processBulk()
+            if (!processBulk()) {
+                return -1
+            }
         } catch (e: Exception) {
             AppLog.e("AapRead: Error in processBulk: ${e.message}")
             fifo.clear() // Hard reset on error
+            return -1
         }
         return 0
     }
 
-    private fun processBulk() {
+    private fun processBulk(): Boolean {
         fifo.flip()
 
         while (fifo.remaining() >= AapMessageIncoming.EncryptedHeader.SIZE) {
@@ -77,10 +82,10 @@ internal class AapReadMultipleMessages(
                 declaredTotal = Utils.bytesToInt(skipBuffer, 0, false)
             }
 
-            if (recvHeader.enc_len > msgBuffer.size || recvHeader.enc_len < 0) {
-                AppLog.e("AapRead: Invalid message length (${recvHeader.enc_len}). Resetting FIFO.")
+            if (recvHeader.enc_len > MAX_ENCRYPTED_MSG_BYTES || recvHeader.enc_len < 0) {
+                AppLog.e("AapRead: Invalid message length (${recvHeader.enc_len}). Disconnecting.")
                 fifo.clear()
-                return 
+                return false
             }
 
             if (fifo.remaining() < recvHeader.enc_len) {
@@ -88,7 +93,8 @@ internal class AapReadMultipleMessages(
                 break
             }
 
-            fifo.get(msgBuffer, 0, recvHeader.enc_len)
+            val bodyOffset = fifo.position()
+            fifo.position(bodyOffset + recvHeader.enc_len)
 
             // Reader-stage fault injection - see the same branch in AapReadSingleMessage, and
             // shouldDropForFaultInjection for why the decrypt below is not skipped with it.
@@ -106,7 +112,7 @@ internal class AapReadMultipleMessages(
                 // Unconditional, including for a message about to be dropped: the SSL engine's
                 // record sequence advances per record and a record we never unwrap desynchronises
                 // the session for good.
-                val msg = AapMessageIncoming.decrypt(recvHeader, 0, msgBuffer, ssl)
+                val msg = AapMessageIncoming.decrypt(recvHeader, bodyOffset, fifo.array(), ssl)
 
                 if (msg != null && !injectedDrop) {
                     handler.handle(msg)
@@ -117,5 +123,10 @@ internal class AapReadMultipleMessages(
         }
 
         fifo.compact()
+        return true
+    }
+
+    companion object {
+        private const val MAX_ENCRYPTED_MSG_BYTES = 65_535
     }
 }

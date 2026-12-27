@@ -131,7 +131,6 @@
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:label="MG4Link"
-        android:largeHeap="true"
         android:supportsRtl="true"
         android:localeConfig="@xml/locales_config"
         tools:targetApi="33"

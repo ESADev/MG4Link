@@ -1,7 +1,7 @@
 package com.andrerinas.openheadunit.aap
 
 import com.andrerinas.openheadunit.aap.protocol.proto.Sensors
-import com.google.protobuf.UnknownFieldSet
+import com.andrerinas.openheadunit.aap.WireFields
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -54,9 +54,9 @@ class VehicleSensorsTest {
     @Test fun `the battery goes in per cent and the range in kilometres, with no low-fuel warning`() {
         val batch = VehicleSensors.energyBatch(VehicleSensors.energy(42.6, 124)!!)
         // Read back on the wire, by the Android Auto protocol's field numbers, not by our .proto's names.
-        val wire = UnknownFieldSet.parseFrom(batch.toByteArray())
+        val wire = WireFields.parseFrom(batch.toByteArray())
         assertEquals(setOf(6), wire.asMap().keys)
-        val fuel = UnknownFieldSet.parseFrom(wire.getField(6).lengthDelimitedList.single())
+        val fuel = WireFields.parseFrom(wire.getField(6).lengthDelimitedList.single())
         assertEquals(listOf(43L), fuel.getField(1).varintList)
         assertEquals(listOf(124L), fuel.getField(2).varintList)
         assertFalse(fuel.hasField(3))
@@ -83,9 +83,9 @@ class VehicleSensorsTest {
     /** The odometer, which apps read as the car's mileage through the Car App Library. */
     @Test fun `the odometer goes in tenths of a kilometre, field 1 of sensor 5's data`() {
         val batch = VehicleSensors.odometerBatch(VehicleSensors.odometerTenths(12_345.67)!!)
-        val wire = UnknownFieldSet.parseFrom(batch.toByteArray())
+        val wire = WireFields.parseFrom(batch.toByteArray())
         assertEquals(setOf(5), wire.asMap().keys)
-        val odometer = UnknownFieldSet.parseFrom(wire.getField(5).lengthDelimitedList.single())
+        val odometer = WireFields.parseFrom(wire.getField(5).lengthDelimitedList.single())
         assertEquals(listOf(123_457L), odometer.getField(1).varintList)
         assertFalse(odometer.hasField(2))
     }

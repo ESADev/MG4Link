@@ -47,6 +47,7 @@ class PhoneHotspotClient(
     @Volatile private var lastWifiEnableAttemptMs: Long = 0L
     @Volatile private var lastSwitchAttemptMs: Long = 0L
     @Volatile private var lastScanAttemptMs: Long = 0L
+    @Volatile private var consecutiveEmptyScans: Int = 0
     @Volatile private var notifiedServerOffForNetwork: Network? = null
 
     private var callbackRegistered = false
@@ -79,6 +80,8 @@ class PhoneHotspotClient(
                 activeWifiNetwork = findActiveWifiNetwork()
                 lastLoggedRefusalGateway = null
                 failureCount = 0
+                consecutiveEmptyScans = 0
+                lastScanAttemptMs = 0L
                 notifiedServerOffForNetwork = null
                 closeInFlightSocket()
                 AppLog.i("PhoneHotspotClient: Wi-Fi network lost ($network)")
@@ -117,6 +120,7 @@ class PhoneHotspotClient(
         lastWifiEnableAttemptMs = 0L
         lastSwitchAttemptMs = 0L
         lastScanAttemptMs = 0L
+        consecutiveEmptyScans = 0
         notifiedServerOffForNetwork = null
         AppLog.i("PhoneHotspotClient: Stopped")
     }
@@ -134,6 +138,7 @@ class PhoneHotspotClient(
             lastWifiEnableAttemptMs = 0L
             lastSwitchAttemptMs = 0L
             lastScanAttemptMs = 0L
+            consecutiveEmptyScans = 0
         }
         if (activeWifiNetwork == null) {
             activeWifiNetwork = findActiveWifiNetwork()
@@ -148,6 +153,7 @@ class PhoneHotspotClient(
 
     private fun resetBackoff() {
         failureCount = 0
+        consecutiveEmptyScans = 0
         lastLoggedRefusalGateway = null
     }
 
@@ -238,7 +244,10 @@ class PhoneHotspotClient(
         val currentSsid = try { wifi.connectionInfo?.ssid } catch (_: Exception) { null }
         val normalizedKnown = known.mapNotNull(PhoneHotspotPolicy::normalizeSsid).toSet()
         val currentNormalized = PhoneHotspotPolicy.normalizeSsid(currentSsid)
-        if (currentNormalized != null && currentNormalized in normalizedKnown) return false
+        if (currentNormalized != null && currentNormalized in normalizedKnown) {
+            consecutiveEmptyScans = 0
+            return false
+        }
 
         val saved = try {
             @Suppress("DEPRECATION")
@@ -261,6 +270,7 @@ class PhoneHotspotClient(
         val targetNetId = PhoneHotspotPolicy.preferredHotspotNetworkId(known, currentSsid, saved, scanned)
         val now = SystemClock.elapsedRealtime()
         if (targetNetId != null) {
+            consecutiveEmptyScans = 0
             if (lastSwitchAttemptMs == 0L || now - lastSwitchAttemptMs >= SWITCH_COOLDOWN_MS) {
                 if (!isRunning || !canConnect()) return false
                 lastSwitchAttemptMs = now
@@ -272,12 +282,16 @@ class PhoneHotspotClient(
                 AppLog.i("PhoneHotspotClient: known Android Auto phone hotspot is in range — switching car Wi-Fi to it (netId=$targetNetId, ok=$ok)")
                 return ok
             }
-        } else if (lastScanAttemptMs == 0L || now - lastScanAttemptMs >= SCAN_COOLDOWN_MS) {
-            if (!isRunning || !canConnect()) return false
-            lastScanAttemptMs = now
-            @Suppress("DEPRECATION")
-            try { wifi.startScan() } catch (_: Exception) {}
-            AppLog.d("PhoneHotspotClient: scanning for known phone hotspot")
+        } else {
+            val scanCooldownMs = if (consecutiveEmptyScans >= 3) SCAN_BACKOFF_COOLDOWN_MS else SCAN_COOLDOWN_MS
+            if (lastScanAttemptMs == 0L || now - lastScanAttemptMs >= scanCooldownMs) {
+                if (!isRunning || !canConnect()) return false
+                lastScanAttemptMs = now
+                consecutiveEmptyScans++
+                @Suppress("DEPRECATION")
+                try { wifi.startScan() } catch (_: Exception) {}
+                AppLog.d("PhoneHotspotClient: scanning for known phone hotspot (attempt=$consecutiveEmptyScans)")
+            }
         }
         return false
     }
@@ -412,6 +426,7 @@ class PhoneHotspotClient(
         private const val WIFI_ENABLE_WAIT_MS = 3_000L
         private const val SWITCH_COOLDOWN_MS = 20_000L
         private const val SCAN_COOLDOWN_MS = 20_000L
+        private const val SCAN_BACKOFF_COOLDOWN_MS = 60_000L
         private const val SWITCH_SETTLE_WAIT_MS = 3_000L
     }
 }

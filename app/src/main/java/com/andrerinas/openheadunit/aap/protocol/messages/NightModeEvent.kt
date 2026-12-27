@@ -1,7 +1,7 @@
 package com.andrerinas.openheadunit.aap.protocol.messages
 
 import com.andrerinas.openheadunit.aap.protocol.proto.Sensors
-import com.google.protobuf.Message
+import com.google.protobuf.MessageLite
 
 
 
@@ -9,7 +9,7 @@ class NightModeEvent(enabled: Boolean)
     : SensorEvent(Sensors.SensorType.NIGHT_VALUE, makeProto(enabled)) {
 
     companion object {
-        internal fun makeProto(enabled: Boolean): Message {
+        internal fun makeProto(enabled: Boolean): MessageLite {
             return Sensors.SensorBatch.newBuilder().also {
                 it.addNightMode(
                         Sensors.SensorBatch.NightData.newBuilder().apply {

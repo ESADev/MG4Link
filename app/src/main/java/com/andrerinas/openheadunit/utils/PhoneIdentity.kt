@@ -2,7 +2,7 @@ package com.andrerinas.openheadunit.utils
 
 import android.content.Context
 import android.os.SystemClock
-import com.google.protobuf.UnknownFieldSet
+import com.andrerinas.openheadunit.aap.protocol.proto.Control
 
 /**
  * Which paired phone is on the projection when it never gives its Bluetooth address (#59), as
@@ -25,15 +25,11 @@ object PhoneIdentity {
     @Volatile private var sessionInstanceId: String? = null
     @Volatile private var sessionStartedAtMs = 0L
 
-    /** PhoneInfo.instance_id from the service discovery request's unknown fields, or null. */
-    fun instanceId(fields: UnknownFieldSet): String? {
-        return try {
-            val info = fields.getField(FIELD_PHONE_INFO)?.lengthDelimitedList?.firstOrNull() ?: return null
-            UnknownFieldSet.parseFrom(info).getField(FIELD_INSTANCE_ID)?.lengthDelimitedList?.firstOrNull()
-                ?.toStringUtf8()?.takeIf { it.isNotBlank() }
-        } catch (e: Exception) {
-            null
-        }
+    /** PhoneInfo.instance_id from the service discovery request, or null. */
+    fun instanceId(request: Control.ServiceDiscoveryRequest): String? {
+        if (!request.hasPhoneInfo()) return null
+        val info = request.phoneInfo
+        return if (info.hasInstanceId()) info.instanceId.takeIf { it.isNotBlank() } else null
     }
 
     /**

@@ -4,7 +4,7 @@ import android.view.MotionEvent
 import com.andrerinas.openheadunit.aap.AapMessage
 import com.andrerinas.openheadunit.aap.protocol.Channel
 import com.andrerinas.openheadunit.aap.protocol.proto.Input
-import com.google.protobuf.Message
+import com.google.protobuf.MessageLite
 
 class TouchEvent(timeStamp: Long, action: Input.TouchEvent.PointerAction, actionIndex: Int, pointerData: Iterable<Triple<Int, Int, Int>>)
     : AapMessage(Channel.ID_INP, Input.MsgType.EVENT_VALUE, makeProto(timeStamp, action, actionIndex, pointerData)) {
@@ -29,7 +29,7 @@ class TouchEvent(timeStamp: Long, action: Input.TouchEvent.PointerAction, action
             }
         }
 
-        private fun makeProto(timeStamp: Long, action: Input.TouchEvent.PointerAction, actionIndex: Int, pointerData: Iterable<Triple<Int, Int, Int>>): Message {
+        private fun makeProto(timeStamp: Long, action: Input.TouchEvent.PointerAction, actionIndex: Int, pointerData: Iterable<Triple<Int, Int, Int>>): MessageLite {
             val touchEvent = Input.TouchEvent.newBuilder()
                     .also {
                         pointerData.forEach { data ->

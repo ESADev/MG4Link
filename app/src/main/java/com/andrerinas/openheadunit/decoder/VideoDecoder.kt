@@ -174,8 +174,7 @@ class VideoDecoder(
         fun isHevcDecoderAvailable(includeSoftware: Boolean): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return false
 
-            val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
-            for (info in codecList.codecInfos) {
+            for (info in DecoderCapabilityReport.cachedCodecInfos) {
                 if (info.isEncoder) continue
                 for (type in info.supportedTypes) {
                     if (type.equals("video/hevc", ignoreCase = true)) {
@@ -325,16 +324,17 @@ class VideoDecoder(
     // undrained, which turned a busy decoder into stalled audio and late keepalives. Frames are
     // copied on the way in because the transport reuses the buffer it hands us.
     private class PendingFrame(var data: ByteArray, var size: Int, var arrivalNanos: Long)
-    // Derived once per decoder rather than per session: the queue is allocated here, and fpsLimit
-    // only changes when the user changes it, which restarts the service that owns this object.
-    private val frameQueueCapacity = VideoFeedQueuePolicy.capacityFor(settings.fpsLimit)
+    // Sized for up to 60 fps so switching 30 -> 60 fps and reconnecting without restarting the
+    // process never leaves this singleton decoder's queue below INPUT_DEQUEUE_PATIENCE_MS (300 ms).
+    private val frameQueueCapacity = VideoFeedQueuePolicy.capacityFor(60)
     private val frameQueue = ArrayBlockingQueue<PendingFrame>(frameQueueCapacity)
     private val framePool = ArrayBlockingQueue<PendingFrame>(frameQueueCapacity + 2)
 
     private val constrained = memoryReading.profile == DeviceMemoryProfile.CONSTRAINED
     private val minPooledFrameBytes =
         if (constrained) MIN_POOLED_FRAME_BYTES_CONSTRAINED else MIN_POOLED_FRAME_BYTES
-    private val pooledByteBudget = if (constrained) CONSTRAINED_POOL_BUDGET_BYTES else Int.MAX_VALUE
+    // Cap framePool even on NORMAL/AMPLE so 32 peak-sized keyframes never pin 10+ MB of Java heap.
+    private val pooledByteBudget = if (constrained) CONSTRAINED_POOL_BUDGET_BYTES else 4 * 1024 * 1024
 
     /**
      * Bytes currently held by [framePool]. Atomic because frames are returned from both the feed
@@ -525,11 +525,13 @@ class VideoDecoder(
     fun parkFrom(surface: Surface): Boolean = synchronized(this) {
         val current = codec
         if (Build.VERSION.SDK_INT < 23 || mSurface !== surface || current == null || !running) return false
+        var texture: android.graphics.SurfaceTexture? = null
+        var offscreen: Surface? = null
         return try {
-            val texture = android.graphics.SurfaceTexture(0).apply {
+            texture = android.graphics.SurfaceTexture(0).apply {
                 setDefaultBufferSize(mWidth.coerceAtLeast(1), mHeight.coerceAtLeast(1))
             }
-            val offscreen = Surface(texture)
+            offscreen = Surface(texture)
             parked = true
             current.setOutputSurface(offscreen)
             parkingTexture = texture
@@ -539,6 +541,8 @@ class VideoDecoder(
             true
         } catch (e: Exception) {
             parked = false
+            runCatching { offscreen?.release() }
+            runCatching { texture?.release() }
             AppLog.w("Decoder could not park off-screen (${e.message}); stopping as usual")
             false
         }
@@ -656,7 +660,8 @@ class VideoDecoder(
                     return true
                 } catch (e: Exception) {
                     AppLog.w("Decoder unpark failed (${e.message}); restarting it on the new surface")
-                    releaseParking()
+                    // Leave parked=true and mSurface intact so stop() below safely joins outputThread
+                    // and releases codec BEFORE releasing parkingTexture and the offscreen Surface.
                 }
             }
 
@@ -859,7 +864,9 @@ class VideoDecoder(
         synchronized(this) {
             // Input-side liveness: bytes are arriving from the phone right now.
             lastInputBytesReceivedMs = SystemClock.elapsedRealtime()
-            certainStreamType(buffer, offset, size)?.let { streamTypeSeen = it }
+            if (streamTypeSeen == null) {
+                certainStreamType(buffer, offset, size)?.let { streamTypeSeen = it }
+            }
 
             // Check if a restart was requested by output thread
             if (decoderNeedsRestart) {
@@ -1086,7 +1093,7 @@ class VideoDecoder(
     private fun feedThreadLoop() {
         AppLog.i(
             "Feed thread started (queue holds $frameQueueCapacity frames, " +
-                "${VideoFeedQueuePolicy.heldMsAt(settings.fpsLimit)}ms at ${settings.fpsLimit}fps)"
+                "${frameQueueCapacity * 1000L / settings.fpsLimit.coerceAtLeast(1)}ms at ${settings.fpsLimit}fps)"
         )
         val self = Thread.currentThread()
         while (running && feedThread === self) {
@@ -1865,11 +1872,13 @@ class VideoDecoder(
 
         val renderedFps = rendered * 1000 / elapsed
         val fedFps = fed * 1000 / elapsed
-        AppLog.i(
-            "Throughput over ${elapsed}ms: rendered=$rendered (${renderedFps}fps), " +
-                "fed=$fed (${fedFps}fps), dropped=$dropped, skipped=$skipped, " +
-                "inputWait=${inputWait}ms, codec=$currentCodecName"
-        )
+        if (dropped > 0 || skipped > 0 || inputWait > 50 || AppLog.LOG_DEBUG) {
+            AppLog.i(
+                "Throughput over ${elapsed}ms: rendered=$rendered (${renderedFps}fps), " +
+                    "fed=$fed (${fedFps}fps), dropped=$dropped, skipped=$skipped, " +
+                    "inputWait=${inputWait}ms, codec=$currentCodecName"
+            )
+        }
         reportBackpressure(elapsed, inputWait, dropped)
     }
 
@@ -1969,7 +1978,7 @@ class VideoDecoder(
             }
 
             try {
-                val outputIndex = currentCodec.dequeueOutputBuffer(bufferInfo, 10000L)
+                val outputIndex = currentCodec.dequeueOutputBuffer(bufferInfo, 100_000L)
                 if (outputIndex >= 0) {
                     // Catch up to the newest ready frame instead of replaying the backlog. A link
                     // that goes quiet for a few hundred milliseconds delivers what it owed in one
@@ -2159,7 +2168,7 @@ class VideoDecoder(
      */
     private fun findBestCodec(mimeType: String, preferHardware: Boolean): String? {
         val codecInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.toList()
+            DecoderCapabilityReport.cachedCodecInfos.toList()
         } else {
             @Suppress("DEPRECATION")
             val count = MediaCodecList.getCodecCount()

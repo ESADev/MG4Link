@@ -66,9 +66,10 @@ class SingleKeyKeyManager(certificate: X509Certificate, privateKey: PrivateKey):
         private const val DEFAULT_ALIAS = "defaultSingleKeyAlias"
 
         private fun createCertificate(context: Context): X509Certificate {
-            val certStream = context.resources.openRawResource(R.raw.cert)
             val certificateFactory = CertificateFactory.getInstance("X.509")
-            return certificateFactory.generateCertificate(certStream) as X509Certificate
+            return context.resources.openRawResource(R.raw.cert).use { certStream ->
+                certificateFactory.generateCertificate(certStream) as X509Certificate
+            }
         }
 
         private fun createPrivateKey(context: Context): PrivateKey {

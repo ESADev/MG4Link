@@ -1035,20 +1035,31 @@ object EVHardware {
     // Init
     // -------------------------------------------------------------------------
 
-    fun init(context: Context) {
-        if (sInitialized) return
+    @Volatile private var sTelemetryOnly = false
+
+    @Synchronized
+    fun init(context: Context, telemetryOnly: Boolean = false) {
+        if (sInitialized && (!sTelemetryOnly || telemetryOnly)) return
+        val upgrading = sInitialized && sTelemetryOnly && !telemetryOnly
         sInitialized = true
+        sTelemetryOnly = telemetryOnly
         sAppContext = context.applicationContext
-        // Cached here so the catalogue predicate stays a property read: every editor and the
-        // diagnostic ask `effectProven` once per entry, several times a screen.
-        GlassEvidence.load(context)
-        com.evsuite.hardware.saic.RadioBandMemory.load(context)
-        AppLogger.i(TAG, "=== EVHardware.init() === uid=${android.os.Process.myUid()} sdk=${android.os.Build.VERSION.SDK_INT} device=${android.os.Build.DEVICE}")
-        // Energy SoC/range share this hub with the stock charging UI — bind once here.
-        runCatching { SaicHub.connect(context.applicationContext) }
-            .onFailure { AppLogger.w(TAG, "SaicHub.connect: ${it.message}") }
-        bindCarService(context)
-        sVehicleBinder = getBinderService("vehiclesetting")
+        if (!telemetryOnly) {
+            // Cached here so the catalogue predicate stays a property read: every editor and the
+            // diagnostic ask `effectProven` once per entry, several times a screen.
+            GlassEvidence.load(context)
+            com.evsuite.hardware.saic.RadioBandMemory.load(context)
+        }
+        AppLogger.i(TAG, "=== EVHardware.init(telemetryOnly=$telemetryOnly, upgrading=$upgrading) === uid=${android.os.Process.myUid()} sdk=${android.os.Build.VERSION.SDK_INT} device=${android.os.Build.DEVICE}")
+        if (!upgrading) {
+            // Energy SoC/range share this hub with the stock charging UI — bind once here.
+            runCatching { SaicHub.connect(context.applicationContext) }
+                .onFailure { AppLogger.w(TAG, "SaicHub.connect: ${it.message}") }
+            bindCarService(context)
+        }
+        if (!telemetryOnly) {
+            sVehicleBinder = getBinderService("vehiclesetting")
+        }
         when {
             FirmwareInfo.getGeneration() == FirmwareInfo.Gen.SWI68  -> initKatman4Swi68(context)
             FirmwareInfo.getGeneration() == FirmwareInfo.Gen.SWI165 -> initKatman4Swi68(context)  // same SDK que SWI68
@@ -1058,19 +1069,22 @@ object EVHardware {
         }
         // Katman5 — detection IGNITION_STATE push (VehicleConditionManager ou ICarGeneralService)
         // SWI132 uses the same observed ICarGeneralService path as SWI69/SWI131.
-        if (FirmwareInfo.isNewGenVsm() || FirmwareInfo.getGeneration() == FirmwareInfo.Gen.SWI132)
-            initKatman5Swi69(context)
-        else
+        if (FirmwareInfo.isNewGenVsm() || FirmwareInfo.getGeneration() == FirmwareInfo.Gen.SWI132) {
+            if (!telemetryOnly) initKatman5Swi69(context)
+        } else {
             initKatman5(context)
-        if (sVehicleBinder != null)
-            AppLogger.i(TAG, "  ✓ Katman2: vehiclesetting binder OK")
-        else
-            AppLogger.w(TAG, "  ✗ Katman2: vehiclesetting null (SELinux — expected)")
+        }
+        if (!telemetryOnly) {
+            if (sVehicleBinder != null)
+                AppLogger.i(TAG, "  ✓ Katman2: vehiclesetting binder OK")
+            else
+                AppLogger.w(TAG, "  ✗ Katman2: vehiclesetting null (SELinux — expected)")
 
-        // Cranking auto du watcher door au boot si la feature est enabled (tous firmwares).
-        startDoorWatcherIfEnabled()
-        // Car connection established even if the feature is OFF → the Diagnostic probe can read the doors.
-        if (hasDoorVolumeFeature()) connectCarProperty()
+            // Cranking auto du watcher door au boot si la feature est enabled (tous firmwares).
+            startDoorWatcherIfEnabled()
+            // Car connection established even if the feature is OFF → the Diagnostic probe can read the doors.
+            if (hasDoorVolumeFeature()) connectCarProperty()
+        }
 
         AppLogger.i(TAG, "========================================")
     }
@@ -1289,7 +1303,12 @@ object EVHardware {
     // -------------------------------------------------------------------------
 
     private fun initKatman4(context: Context) {
-        if (sVpm != null) return
+        if (sVpm != null) {
+            if (!sTelemetryOnly && (sVsm133 == null || sGeneral == null || sVcontrol == null || sSmartSound == null)) {
+                initKatman4NonTelemetryManagers(context)
+            }
+            return
+        }
         val launcherCtx: Context
         val vpmClass: Class<*>
         try {
@@ -1347,30 +1366,62 @@ object EVHardware {
         initWithServiceListener(vpm!!, context, launcherCtx)
 
         // 3) VehicleSettingManager pour SWI133 (ELK) — same singleton que SWI68
-        tryInitVsm133(launcherCtx, context)
+        if (!sTelemetryOnly) {
+            tryInitVsm133(launcherCtx, context)
 
-        // 3b) GeneralManager pour SWI133 (brightness screen)
-        tryInitGeneralManager(launcherCtx, context)
-        tryInitVehicleControlManager(launcherCtx, context)
+            // 3b) GeneralManager pour SWI133 (brightness screen)
+            tryInitGeneralManager(launcherCtx, context)
+            tryInitVehicleControlManager(launcherCtx, context)
 
-        // 3c) SmartSoundManager pour SWI133 (loudness audio)
-        tryInitSmartSoundManager(launcherCtx, context)
+            // 3c) SmartSoundManager pour SWI133 (loudness audio)
+            tryInitSmartSoundManager(launcherCtx, context)
+        }
 
         // 4) Retries to obtain mIVehiclePropertyService and VSM133 once the service is connected
         val h = Handler(Looper.getMainLooper())
         listOf(2_000L, 5_000L, 10_000L, 15_000L, 20_000L, 30_000L, 45_000L, 60_000L).forEach { delay ->
             h.postDelayed({
                 if (sVpmService == null) tryGetVpmService(sVpm ?: return@postDelayed)
-                if (sVsm133 == null) tryInitVsm133(launcherCtx, context)
-                if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
-                if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
-                if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
-                if (doorVolumeEnabled() && sCarPropMgr == null) startDoorVolumeWatcher()
+                if (!sTelemetryOnly) {
+                    if (sVsm133 == null) tryInitVsm133(launcherCtx, context)
+                    if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
+                    if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
+                    if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
+                    if (doorVolumeEnabled() && sCarPropMgr == null) startDoorVolumeWatcher()
+                }
             }, delay)
         }
 
         tryGetVpmService(vpm!!)
         AppLogger.i(TAG, "  Katman4: VPM ready — mIVehiclePropertyService=${if (sVpmService != null) "OK ✓" else "null (en attente)"}")
+    }
+
+    private fun initKatman4NonTelemetryManagers(context: Context) {
+        val launcherCtx = try {
+            context.createPackageContext(
+                LAUNCHER68_PKG,
+                android.content.Context.CONTEXT_INCLUDE_CODE or android.content.Context.CONTEXT_IGNORE_SECURITY
+            )
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "  Katman4 upgrade: launcherCtx error: ${e.message}")
+            return
+        }
+        if (sVsm133 == null) tryInitVsm133(launcherCtx, context)
+        if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
+        if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
+        if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
+        val h = Handler(Looper.getMainLooper())
+        listOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L).forEach { delay ->
+            h.postDelayed({
+                if (!sTelemetryOnly) {
+                    if (sVsm133 == null) tryInitVsm133(launcherCtx, context)
+                    if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
+                    if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
+                    if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
+                    if (doorVolumeEnabled() && sCarPropMgr == null) startDoorVolumeWatcher()
+                }
+            }, delay)
+        }
     }
 
     private fun initWithServiceListener(vpm: Any, context: Context, launcherCtx: Context) {
@@ -1808,7 +1859,12 @@ object EVHardware {
     // -------------------------------------------------------------------------
 
     private fun initKatman4Swi68(context: Context) {
-        if (sVsm != null) return
+        if (sVsm != null) {
+            if (!sTelemetryOnly && (sGeneral == null || sVcontrol == null || sSmartSound == null)) {
+                initKatman4Swi68NonTelemetryManagers(context)
+            }
+            return
+        }
         val launcherCtx: Context
         val vsmClass: Class<*>
         try {
@@ -1868,12 +1924,14 @@ object EVHardware {
 
         sVsm?.let { tryGetVsmService(it, vsmClass) }
 
-        // GeneralManager pour SWI68/SWI165 (brightness screen) — same launcher context
-        tryInitGeneralManager(launcherCtx, context)
-        tryInitVehicleControlManager(launcherCtx, context)
+        if (!sTelemetryOnly) {
+            // GeneralManager pour SWI68/SWI165 (brightness screen) — same launcher context
+            tryInitGeneralManager(launcherCtx, context)
+            tryInitVehicleControlManager(launcherCtx, context)
 
-        // SmartSoundManager pour SWI68/SWI165 (loudness audio) — same launcher context
-        tryInitSmartSoundManager(launcherCtx, context)
+            // SmartSoundManager pour SWI68/SWI165 (loudness audio) — same launcher context
+            tryInitSmartSoundManager(launcherCtx, context)
+        }
 
         // Retries to obtain mVehicleSettingService and the singleton if not ready yet
         val h = Handler(Looper.getMainLooper())
@@ -1888,9 +1946,36 @@ object EVHardware {
                     } catch (_: Exception) {}
                 }
                 sVsm?.let { if (sVsmService == null) tryGetVsmService(it, vsmClass) }
-                if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
-                if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
-                if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
+                if (!sTelemetryOnly) {
+                    if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
+                    if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
+                    if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
+                }
+            }, delay)
+        }
+    }
+
+    private fun initKatman4Swi68NonTelemetryManagers(context: Context) {
+        val launcherCtx = try {
+            context.createPackageContext(
+                LAUNCHER68_PKG,
+                android.content.Context.CONTEXT_INCLUDE_CODE or android.content.Context.CONTEXT_IGNORE_SECURITY
+            )
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "  SWI68 upgrade: launcherCtx error: ${e.message}")
+            return
+        }
+        if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
+        if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
+        if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
+        val h = Handler(Looper.getMainLooper())
+        listOf(1_000L, 3_000L, 5_000L, 10_000L, 20_000L, 30_000L).forEach { delay ->
+            h.postDelayed({
+                if (!sTelemetryOnly) {
+                    if (sGeneral == null) tryInitGeneralManager(launcherCtx, context)
+                    if (sVcontrol == null) tryInitVehicleControlManager(launcherCtx, context)
+                    if (sSmartSound == null) tryInitSmartSoundManager(launcherCtx, context)
+                }
             }, delay)
         }
     }
@@ -3954,7 +4039,7 @@ object EVHardware {
     }
 
     private fun setupVcmCallback(vcm: Any, launcherCtx: Context) {
-        if (sVcmCallbackRegistered) return
+        if (sTelemetryOnly || sVcmCallbackRegistered) return
 
         val registerMethod = vcm.javaClass.methods.firstOrNull { m ->
             m.name == "registerVehicleConditionCallback" && m.parameterCount == 1

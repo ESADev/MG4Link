@@ -82,7 +82,7 @@ class ServiceDiscoveryResponseTest {
     fun `the car is electric with Type 2 and CCS2 sockets, and gives its sensors`() {
         val sensors = discovery().service(Channel.ID_SEN).sensorSourceService
         // Read back on the wire, by the Android Auto protocol's field numbers, not by our .proto's names.
-        val wire = com.google.protobuf.UnknownFieldSet.parseFrom(sensors.toByteArray())
+        val wire = com.andrerinas.openheadunit.aap.WireFields.parseFrom(sensors.toByteArray())
         assertEquals(listOf(10L), wire.getField(3).varintList) // ELECTRIC
         assertEquals(listOf(2L, 5L), wire.getField(4).varintList) // Type 2, CCS2
         val types = sensors.sensorsList.map { it.type }
@@ -95,8 +95,8 @@ class ServiceDiscoveryResponseTest {
         fun numbers(): List<Long> {
             val sensors = discovery().service(Channel.ID_SEN).sensorSourceService
             // Read back on the wire: sensors are field 1, each one's type its field 1.
-            return com.google.protobuf.UnknownFieldSet.parseFrom(sensors.toByteArray()).getField(1).lengthDelimitedList
-                .map { com.google.protobuf.UnknownFieldSet.parseFrom(it).getField(1).varintList.single() }
+            return com.andrerinas.openheadunit.aap.WireFields.parseFrom(sensors.toByteArray()).getField(1).lengthDelimitedList
+                .map { com.andrerinas.openheadunit.aap.WireFields.parseFrom(it).getField(1).varintList.single() }
         }
         settings.batteryForGoogleMaps = true
         assertTrue(numbers().containsAll(listOf(6L, 23L, 25L, 26L)))
@@ -129,13 +129,27 @@ class ServiceDiscoveryResponseTest {
         assertTrue(discovery().service(Channel.ID_INP).inputSourceService.keycodesSupportedCount > 0)
     }
 
+    @Test
+    fun `optional 60 fps is advertised when selected and legacy fps-limit is ignored`() {
+        app.getSharedPreferences(com.andrerinas.openheadunit.utils.Settings.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putInt("fps-limit", 60).apply()
+        assertEquals(30, settings.fpsLimit)
+        settings.fpsLimit = 60
+        assertEquals(60, settings.fpsLimit)
+        val video = discovery().service(Channel.ID_VID).mediaSinkService
+        assertTrue(video.videoConfigsCount > 0)
+        for (config in video.videoConfigsList) {
+            assertEquals(Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._60, config.frameRate)
+        }
+    }
+
     /** #105: without it Android Auto adds an Exit button since MG4Link asks protocol 7.0. */
     @Test
     fun `the screen says the car has its own way back, with the margins it had`() {
         val video = discovery().service(Channel.ID_VID).mediaSinkService
         for (config in video.videoConfigsList) {
             // Read back on the wire: control.proto does not declare field 11.
-            val wire = com.google.protobuf.UnknownFieldSet.parseFrom(config.toByteArray())
+            val wire = com.andrerinas.openheadunit.aap.WireFields.parseFrom(config.toByteArray())
             val ui = Media.UiConfig.parseFrom(wire.getField(11).lengthDelimitedList.single())
             assertEquals(listOf(Media.UiConfig.UiElement.UI_ELEMENT_NATIVE_UI_AFFORDANCE), ui.nativeUiElementsList)
             assertEquals(config.marginWidth, ui.margins.left + ui.margins.right)

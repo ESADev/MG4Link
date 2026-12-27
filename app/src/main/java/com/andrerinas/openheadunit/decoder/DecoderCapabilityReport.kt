@@ -60,11 +60,21 @@ object DecoderCapabilityReport {
                 "featureLowLatency=$lowLatency featureAdaptivePlayback=$adaptivePlayback"
     }
 
+    /** Cached codec list so startup does not query MediaCodecList(ALL_CODECS) 4 times. */
+    val cachedCodecInfos: Array<MediaCodecInfo> by lazy {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) emptyArray()
+        else try {
+            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+        } catch (e: Exception) {
+            emptyArray()
+        }
+    }
+
     /** Raw capabilities of [codecName] for [mimeType], or null when they cannot be read. */
     fun capabilitiesOf(codecName: String, mimeType: String): MediaCodecInfo.CodecCapabilities? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null
         return try {
-            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+            cachedCodecInfos
                 .firstOrNull { it.name == codecName }
                 ?.getCapabilitiesForType(mimeType)
         } catch (e: Exception) {
@@ -128,7 +138,7 @@ object DecoderCapabilityReport {
     fun query(mimeType: String, width: Int, height: Int, fps: Int): Capability? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null
         val names = try {
-            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+            cachedCodecInfos
                 .filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mimeType, true) } }
                 .map { it.name }
         } catch (e: Exception) {

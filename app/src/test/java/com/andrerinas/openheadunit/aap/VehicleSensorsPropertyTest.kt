@@ -4,7 +4,7 @@ import com.andrerinas.openheadunit.testing.Property.forAll
 import com.andrerinas.openheadunit.testing.anyFloat
 import com.andrerinas.openheadunit.testing.floatIn
 import com.andrerinas.openheadunit.testing.intIn
-import com.google.protobuf.UnknownFieldSet
+import com.andrerinas.openheadunit.aap.WireFields
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,11 +16,11 @@ import org.junit.Test
  */
 class VehicleSensorsPropertyTest {
 
-    private fun wire(kmh: Float?, gear: Int?): UnknownFieldSet =
-        UnknownFieldSet.parseFrom(VehicleSensors.batch(kmh, gear, sendSpeed = kmh != null, sendGear = gear != null)!!.toByteArray())
+    private fun wire(kmh: Float?, gear: Int?): WireFields =
+        WireFields.parseFrom(VehicleSensors.batch(kmh, gear, sendSpeed = kmh != null, sendGear = gear != null)!!.toByteArray())
 
-    private fun field(batch: UnknownFieldSet, number: Int): UnknownFieldSet? =
-        batch.getField(number).lengthDelimitedList.singleOrNull()?.let { UnknownFieldSet.parseFrom(it) }
+    private fun field(batch: WireFields, number: Int): WireFields? =
+        batch.getField(number).lengthDelimitedList.singleOrNull()?.let { WireFields.parseFrom(it) }
 
     @Test fun `any speed up to 300 km per h reaches the phone in mm per second, within 1`() {
         forAll({ it.floatIn(0f, 300f) }) { kmh ->

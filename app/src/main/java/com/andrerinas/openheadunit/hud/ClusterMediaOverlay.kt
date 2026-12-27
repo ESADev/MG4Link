@@ -41,11 +41,9 @@ internal class ClusterMediaOverlay(
 ) {
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val thread = HandlerThread("cluster-media").also { it.start() }
-    private val io = Handler(thread.looper)
     private val displays = this.context.getSystemService(DisplayManager::class.java)
     private val power = this.context.getSystemService(PowerManager::class.java)
-    private val tabReader = ClusterTabReader(this.context)
+    private var pollAcquired = false
 
     // Track state, main thread.
     private var song = ""
@@ -84,13 +82,16 @@ internal class ClusterMediaOverlay(
         cover = null
         cardDirty = true
         val id = ++metadataId
-        if (enabled() && coverBytes != null && coverBytes.isNotEmpty()) io.post {
-            val bitmap = decode(coverBytes)
-            main.post {
-                if (id == metadataId && !closed) {
-                    cover = bitmap
-                    cardDirty = true
-                    refresh()
+        if (enabled() && coverBytes != null && coverBytes.isNotEmpty()) {
+            ensurePollAcquired()
+            ClusterPollHub.postIo(context) {
+                val bitmap = decode(coverBytes)
+                main.post {
+                    if (id == metadataId && !closed) {
+                        cover = bitmap
+                        cardDirty = true
+                        refresh()
+                    }
                 }
             }
         }
@@ -153,11 +154,26 @@ internal class ClusterMediaOverlay(
         refresh()
     }
 
+    private fun ensurePollAcquired() {
+        if (!pollAcquired) {
+            pollAcquired = true
+            ClusterPollHub.acquire(context)
+        }
+    }
+
+    private fun releasePollIfAcquired() {
+        readPending = false
+        if (pollAcquired) {
+            pollAcquired = false
+            ClusterPollHub.release()
+        }
+    }
+
     fun close() = main.post {
         closed = true
         main.removeCallbacksAndMessages(null)
         hide()
-        io.post { tabReader.close(); thread.quitSafely() }
+        releasePollIfAcquired()
     }
 
     private val tick = Runnable { refresh() }
@@ -168,8 +184,10 @@ internal class ClusterMediaOverlay(
         val wanted = enabled() && song.isNotEmpty() && !otherSourceActive
         if (!wanted) {
             hide()
+            releasePollIfAcquired()
             return
         }
+        ensurePollAcquired()
         val now = SystemClock.elapsedRealtime()
         val isPlaying = playing
         val cardShowing = card != null
@@ -177,10 +195,11 @@ internal class ClusterMediaOverlay(
         if (!readPending) {
             readPending = true
             val btMusic = musicViaBluetooth()
-            io.post {
-                val newTab = tabReader.read()
-                val newTabAt = if (newTab != null) SystemClock.elapsedRealtime() else 0L
-                val newGear = runCatching { com.evsuite.hardware.EVHardware.getGearRaw() }.getOrNull()
+            val posted = ClusterPollHub.postIo(context) {
+                val snap = ClusterPollHub.readSnapshot(context)
+                val newTab = snap.tab
+                val newTabAt = snap.tabAtMs
+                val newGear = snap.gearRaw
                 // Only probe external audio sources while paused and shown (or right as the media tab opens).
                 val checkSource = !isPlaying && (cardShowing || onMediaTab || newTab == ClusterMediaPolicy.TAB_MEDIA)
                 val detectedReason = if (checkSource) detectOtherAudioSourceIfDue(btMusic, force = !cardShowing) else null
@@ -200,6 +219,7 @@ internal class ClusterMediaOverlay(
                     }
                 }
             }
+            if (!posted) readPending = false
         }
         val show = !ClusterYield.active(ClusterYield.Page.MEDIA, now) &&
             ClusterMediaPolicy.visible(true, true, otherSourceActive, tab, now - tabAtMs, gearRaw, power?.isInteractive != false)
@@ -346,18 +366,108 @@ internal class ClusterMediaOverlay(
 }
 
 /**
+ * Shared single-thread cluster poller & Car connection for ClusterMapOverlay,
+ * ClusterGuidanceOverlay, and ClusterMediaOverlay. Starts lazily when at least one overlay
+ * is active, shares a 200 ms cached snapshot of (tab, gearRaw), and closes completely when
+ * no overlay is active or AA disconnects.
+ */
+internal object ClusterPollHub {
+    data class Snapshot(val tab: Int?, val tabAtMs: Long, val gearRaw: Int?)
+
+    private const val CACHE_TTL_MS = 200L
+    private val lock = Any()
+    private var refs = 0
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private var reader: ClusterTabReader? = null
+    @Volatile private var lastSnap = Snapshot(null, 0L, null)
+    @Volatile private var lastReadMs = 0L
+
+    fun acquire(context: Context) {
+        synchronized(lock) {
+            refs++
+            if (thread == null) {
+                val t = HandlerThread("cluster-poll").apply { start() }
+                thread = t
+                handler = Handler(t.looper)
+                reader = ClusterTabReader(context.applicationContext)
+            }
+        }
+    }
+
+    fun release() {
+        val toCloseReader: ClusterTabReader?
+        val toQuitThread: HandlerThread?
+        val toPostHandler: Handler?
+        synchronized(lock) {
+            if (refs <= 0) return
+            refs--
+            if (refs > 0) return
+            toCloseReader = reader
+            toQuitThread = thread
+            toPostHandler = handler
+            reader = null
+            thread = null
+            handler = null
+            lastReadMs = 0L
+        }
+        toPostHandler?.post {
+            toCloseReader?.close()
+            toQuitThread?.quitSafely()
+        }
+    }
+
+    fun postIo(context: Context, block: () -> Unit): Boolean {
+        val h = synchronized(lock) {
+            if (handler == null && refs > 0) {
+                val t = HandlerThread("cluster-poll").apply { start() }
+                thread = t
+                handler = Handler(t.looper)
+                reader = ClusterTabReader(context.applicationContext)
+            }
+            handler
+        }
+        return h?.post(block) == true
+    }
+
+    /** IO thread only. Returns a snapshot cached for up to 200 ms across all active cluster overlays. */
+    fun readSnapshot(context: Context): Snapshot {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReadMs < CACHE_TTL_MS && lastReadMs != 0L) return lastSnap
+        val r = synchronized(lock) {
+            // Only the current active HandlerThread may drive the current reader.
+            if (Thread.currentThread() !== thread) return lastSnap
+            reader
+        } ?: return lastSnap
+        val newTab = r.read()
+        val tabAt = if (newTab != null) SystemClock.elapsedRealtime() else lastSnap.tabAtMs
+        val newGear = runCatching { com.evsuite.hardware.EVHardware.getGearRaw() }.getOrNull()
+        val snap = Snapshot(newTab ?: lastSnap.tab, tabAt, newGear)
+        lastSnap = snap
+        lastReadMs = SystemClock.elapsedRealtime()
+        return snap
+    }
+}
+
+/**
  * Reads the cluster's page through the car service, without changing anything: the vendor
- * instrument cluster manager first, then the generic property manager. Reflection, as android.car
- * is only on the car. IO thread only.
+ * instrument cluster manager first, then the generic property manager. Reflection methods are
+ * cached per class so polling never repeats Class.getMethod() lookups. IO thread only.
  */
 internal class ClusterTabReader(private val context: Context) {
     private var car: Any? = null
-    private var cluster: Any? = null
-    private var properties: Any? = null
+    @Volatile private var cluster: Any? = null
+    @Volatile private var properties: Any? = null
+    private var getCarManagerMethod: java.lang.reflect.Method? = null
+    @Volatile private var getGlobalPropMethod: java.lang.reflect.Method? = null
+    @Volatile private var getPropMethod: java.lang.reflect.Method? = null
+    private var propStatusMethod: java.lang.reflect.Method? = null
+    private var propValueMethod: java.lang.reflect.Method? = null
+    private var propValueClass: Class<*>? = null
 
     private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) { cluster = null; properties = null }
-        override fun onServiceDisconnected(name: ComponentName?) { cluster = null; properties = null }
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) { cluster = null; properties = null; getGlobalPropMethod = null; getPropMethod = null }
+        override fun onServiceDisconnected(name: ComponentName?) { cluster = null; properties = null; getGlobalPropMethod = null; getPropMethod = null }
     }
 
     fun read(): Int? = try {
@@ -365,9 +475,10 @@ internal class ClusterTabReader(private val context: Context) {
             val created = type.getMethod("createCar", Context::class.java, ServiceConnection::class.java)
                 .invoke(null, context, connection) ?: return null
             type.getMethod("connect").invoke(created)
+            getCarManagerMethod = type.getMethod("getCarManager", String::class.java)
             created
         }.also { car = it }
-        val manager = c.javaClass.getMethod("getCarManager", String::class.java)
+        val manager = getCarManagerMethod ?: c.javaClass.getMethod("getCarManager", String::class.java).also { getCarManagerMethod = it }
         if (cluster == null) cluster = runCatching { manager.invoke(c, "vendorinstrumentcluster") }.getOrNull()
         readFrom(cluster, vendor = true) ?: run {
             if (properties == null) properties = runCatching { manager.invoke(c, "property") }.getOrNull()
@@ -379,18 +490,32 @@ internal class ClusterTabReader(private val context: Context) {
 
     private fun readFrom(manager: Any?, vendor: Boolean): Int? {
         manager ?: return null
+        val m = if (vendor) {
+            getGlobalPropMethod ?: runCatching {
+                manager.javaClass.getMethod("getGlobalProperty", Class::class.java, Int::class.javaPrimitiveType)
+            }.getOrNull()?.also { getGlobalPropMethod = it }
+        } else {
+            getPropMethod ?: runCatching {
+                manager.javaClass.getMethod("getProperty", Class::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+            }.getOrNull()?.also { getPropMethod = it }
+        } ?: return null
         for (area in if (vendor) intArrayOf(0) else intArrayOf(0x1000000, 0)) {
             try {
                 var value: Any? = if (vendor)
-                    manager.javaClass.getMethod("getGlobalProperty", Class::class.java, Int::class.javaPrimitiveType)
-                        .invoke(manager, Integer::class.java, ClusterMediaPolicy.TAB_PROPERTY)
-                else manager.javaClass.getMethod("getProperty", Class::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                    .invoke(manager, Integer::class.java, ClusterMediaPolicy.TAB_PROPERTY, area)
+                    m.invoke(manager, Integer::class.java, ClusterMediaPolicy.TAB_PROPERTY)
+                else
+                    m.invoke(manager, Integer::class.java, ClusterMediaPolicy.TAB_PROPERTY, area)
                 val raw = value
                 if (raw != null && raw !is Int) {
-                    val status = runCatching { raw.javaClass.getMethod("getStatus").invoke(raw) as? Int }.getOrNull()
+                    val cls = raw.javaClass
+                    if (propValueClass !== cls) {
+                        propValueClass = cls
+                        propStatusMethod = runCatching { cls.getMethod("getStatus") }.getOrNull()
+                        propValueMethod = runCatching { cls.getMethod("getValue") }.getOrNull()
+                    }
+                    val status = runCatching { propStatusMethod?.invoke(raw) as? Int }.getOrNull()
                     if (status != null && status != 0) continue
-                    value = raw.javaClass.getMethod("getValue").invoke(raw)
+                    value = propValueMethod?.invoke(raw)
                 }
                 if (value is Int && value in 0..7) return value
             } catch (_: Exception) { }
@@ -401,5 +526,7 @@ internal class ClusterTabReader(private val context: Context) {
     fun close() {
         runCatching { car?.javaClass?.getMethod("disconnect")?.invoke(car) }
         car = null; cluster = null; properties = null
+        getCarManagerMethod = null; getGlobalPropMethod = null; getPropMethod = null
+        propStatusMethod = null; propValueMethod = null; propValueClass = null
     }
 }

@@ -222,13 +222,9 @@ message SensorBatch
     repeated GyroscopeData gyro_data = 20; //Sensor not yet supported
     repeated GpsSatelliteData gps_satellite_data = 21;
     // Opaque VehicleEnergyModel protobuf (pass-through to GMS / Google Maps).
-    repeated VehicleEnergyModelData vehicle_energy_model_data = 23;
+    repeated bytes vehicle_energy_model_data = 23;
     repeated bytes raw_vehicle_energy_model = 25;
     repeated bytes raw_ev_trip_settings = 26;
-
-    // Empty wrapper: nested VEM fields travel as unknown fields on the phone.
-    message VehicleEnergyModelData {
-    }
 }
 
 message SensorRequest

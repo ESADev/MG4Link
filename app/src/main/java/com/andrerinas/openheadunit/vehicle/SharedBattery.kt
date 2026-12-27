@@ -156,9 +156,26 @@ object SharedBattery {
     /** Whether the voltage already said NMC on this car (kept across starts). */
     fun nmcSeen(context: Context): Boolean = detector.nmcSeen || prefs(context).getBoolean(KEY_NMC, false)
 
-    private fun dashInstalled(context: Context): Boolean = runCatching {
-        context.packageManager.getApplicationInfo(Mg4DashContract.MG4DASH_PACKAGE, 0).enabled
-    }.getOrDefault(false)
+    private const val DASH_PKG_CACHE_MS = 60_000L
+    @Volatile private var cachedDashAppContext: Context? = null
+    @Volatile private var cachedDashInstalled: Boolean? = null
+    @Volatile private var cachedDashCheckedAtMs = 0L
+
+    private fun dashInstalled(context: Context): Boolean {
+        val appCtx = context.applicationContext ?: context
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = cachedDashInstalled
+        if (cached != null && cachedDashAppContext === appCtx && now - cachedDashCheckedAtMs in 0 until DASH_PKG_CACHE_MS) {
+            return cached
+        }
+        val installed = runCatching {
+            appCtx.packageManager.getApplicationInfo(Mg4DashContract.MG4DASH_PACKAGE, 0).enabled
+        }.getOrDefault(false)
+        cachedDashAppContext = appCtx
+        cachedDashInstalled = installed
+        cachedDashCheckedAtMs = now
+        return installed
+    }
 
     /**
      * At start and every minute: an older choice by hand goes to the key (once), then this app

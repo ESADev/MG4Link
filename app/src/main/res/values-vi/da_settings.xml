@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">Mở cài đặt nhanh của xe (sưởi…) bằng cách vuốt từ trên xuống trên Android Auto. Trên SWI68, biểu ngữ cuộc gọi của xe lại hiện trên Android Auto. Tắt: hãy dùng menu phím tắt của MG4 Dash.</string>
     <string name="dset_video_res">Độ phân giải video</string>
     <string name="dset_video_res_summary">Chọn 720p nếu Android Auto kết nối nhưng không có hình ảnh. Áp dụng từ lần kết nối tiếp theo.</string>
+    <string name="dset_video_fps">Tốc độ khung hình video</string>
+    <string name="dset_video_fps_summary">60 fps giúp hình ảnh mượt hơn (tốt nhất qua USB hoặc Wi-Fi 5 GHz), nhưng tốn thêm tài nguyên điện thoại và băng thông Wi-Fi. Áp dụng từ lần kết nối tiếp theo.</string>
 </resources>

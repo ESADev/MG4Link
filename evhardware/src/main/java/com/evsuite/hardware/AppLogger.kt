@@ -93,8 +93,8 @@ object AppLogger {
     // ---- Internal ----
 
     private fun add(tag: String, level: Level, msg: String) {
-        val entry = Entry(sdf.format(Date()), tag, level, msg)
         synchronized(lock) {
+            val entry = Entry(sdf.format(Date()), tag, level, msg)
             // while, not if: the cap holds even under concurrent adds.
             while (buffer.size >= MAX_ENTRIES) buffer.removeFirst()
             buffer.addLast(entry)

@@ -12,8 +12,9 @@ internal class AapReadSingleMessage(
     : AapRead.Base(connection, ssl, handler, onVideoRunHoled, faultInjector) {
 
     private val recvHeader = AapMessageIncoming.EncryptedHeader()
-    // Increase to 4MB to handle large 1080p/4K/HEVC I-frames
-    private val msgBuffer = ByteArray(4 * 1024 * 1024) 
+    // EncryptedHeader.enc_len is an unsigned 16-bit integer (max 65,535 bytes);
+    // large video/media frames are fragmented across multiple AAP messages.
+    private val msgBuffer = ByteArray(65_544)
     private val fragmentSizeBuffer = ByteArray(4)
 
     override fun doRead(connection: AccessoryConnection): Int {

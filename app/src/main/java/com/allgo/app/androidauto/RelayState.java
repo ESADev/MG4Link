@@ -87,13 +87,19 @@ public final class RelayState {
     private static String pairedMac;
 
     public static synchronized void update(boolean nowActive, String phoneName, String btMac) {
+        boolean prevActive = active;
+        String prevName = name;
+        String prevMac = mac;
         boolean changed = nowActive != active;
         if (nowActive) {
             name = phoneName != null && !phoneName.isEmpty() ? phoneName : "Android Auto";
             if (btMac != null && RuiRepair.isValidMac(btMac)) mac = btMac.toUpperCase();
         }
         active = nowActive;
-        if (prefs != null) {
+        boolean prefsChanged = (active != prevActive)
+                || !java.util.Objects.equals(name, prevName)
+                || !java.util.Objects.equals(mac, prevMac);
+        if (prefs != null && prefsChanged) {
             prefs.edit().putBoolean("active", active).putString("name", name).putString("mac", mac)
                     .putString("serial", serial).apply();
         }

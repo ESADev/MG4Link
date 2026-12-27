@@ -2,7 +2,7 @@ package com.andrerinas.openheadunit.aap.protocol.messages
 
 import android.location.Location
 import com.andrerinas.openheadunit.aap.protocol.proto.Sensors
-import com.google.protobuf.Message
+import com.google.protobuf.MessageLite
 
 class LocationUpdateEvent(location: Location)
     : SensorEvent(Sensors.SensorType.LOCATION_VALUE, makeProto(location)) {
@@ -11,7 +11,7 @@ class LocationUpdateEvent(location: Location)
         /** Stand-in for a fix that reports no accuracy: 100 m, in the field's millimetres. */
         private const val UNKNOWN_ACCURACY_MM = 100_000
 
-        internal fun makeProto(location: Location): Message {
+        internal fun makeProto(location: Location): MessageLite {
             return Sensors.SensorBatch.newBuilder().also { batch ->
                 batch.addLocationData(
                     Sensors.SensorBatch.LocationData.newBuilder().apply {

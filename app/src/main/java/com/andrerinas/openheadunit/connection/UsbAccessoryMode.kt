@@ -83,7 +83,7 @@ class UsbAccessoryMode(private val usbMgr: UsbManager) {
         // len < 0: phone disconnected before the ACK because it started re-enumerating
         //          immediately upon receipt — the command was still received. Treat as success.
         AppLog.i("Acc start sent (len=$len). Waiting for re-enumeration...")
-        try { Thread.sleep(500) } catch (e: Exception) {}
+        try { Thread.sleep(150) } catch (e: Exception) {}
         return true
     }
 

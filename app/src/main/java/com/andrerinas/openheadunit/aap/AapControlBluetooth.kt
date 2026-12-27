@@ -12,14 +12,10 @@ import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.andrerinas.openheadunit.aap.protocol.Channel
+import com.andrerinas.openheadunit.aap.protocol.proto.Bluetooth
 import com.andrerinas.openheadunit.utils.AppLog
 import com.andrerinas.openheadunit.utils.BluetoothHelper
-import com.google.protobuf.DescriptorProtos.DescriptorProto
-import com.google.protobuf.DescriptorProtos.FieldDescriptorProto
-import com.google.protobuf.DescriptorProtos.FileDescriptorProto
-import com.google.protobuf.Descriptors
-import com.google.protobuf.DynamicMessage
-import com.google.protobuf.Message
+import com.google.protobuf.MessageLite
 
 /**
  * Relays Android's Bluetooth passkey to the current Android Auto peer, as stock AllGo does.
@@ -55,9 +51,8 @@ internal class AapControlBluetooth(
         if (closed) return 0
         when (message.type) {
             AUTHENTICATION_RESULT -> {
-                val result = message.parse(DynamicMessage.newBuilder(resultDescriptor)).build()
-                val field = resultDescriptor.findFieldByName("status")
-                if (result.hasField(field)) finishAuthentication(result.getField(field) as Int)
+                val result = message.parse(Bluetooth.BluetoothAuthenticationResult.newBuilder()).build()
+                if (result.hasStatus()) finishAuthentication(result.status)
             }
             PAIRING_REQUEST -> handlePairingRequest(message)
             else -> AppLog.i("Bluetooth channel: unhandled message type=${message.type} size=${message.size}")
@@ -66,9 +61,9 @@ internal class AapControlBluetooth(
     }
 
     private fun handlePairingRequest(message: AapMessage) {
-        val request = message.parse(DynamicMessage.newBuilder(requestDescriptor)).build()
-        val phoneAddress = request.getField(requestDescriptor.findFieldByName("phone_address")) as String
-        val method = request.getField(requestDescriptor.findFieldByName("pairing_method")) as Int
+        val request = message.parse(Bluetooth.BluetoothPairingRequest.newBuilder()).build()
+        val phoneAddress = request.phoneAddress
+        val method = request.pairingMethod
         if (!BluetoothAdapter.checkBluetoothAddress(phoneAddress.uppercase(java.util.Locale.ROOT))) {
             aapTransport.send(AapMessage(Channel.ID_BTH, PAIRING_RESPONSE, pairingResponse(false, INVALID_ADDRESS)))
             return
@@ -172,41 +167,16 @@ internal class AapControlBluetooth(
         private const val INVALID_ADDRESS = -12
         private const val PAIRING_TIMEOUT_MS = 30_000L
 
-        private val messageTypes: List<Descriptors.Descriptor> by lazy {
-            fun field(name: String, number: Int, type: FieldDescriptorProto.Type) =
-                FieldDescriptorProto.newBuilder().setName(name).setNumber(number).setType(type)
-                    .setLabel(FieldDescriptorProto.Label.LABEL_OPTIONAL).build()
-            val file = FileDescriptorProto.newBuilder()
-                .setName("diauto_bluetooth_pairing.proto")
-                .addMessageType(DescriptorProto.newBuilder().setName("BluetoothPairingRequest")
-                    .addField(field("phone_address", 1, FieldDescriptorProto.Type.TYPE_STRING))
-                    .addField(field("pairing_method", 2, FieldDescriptorProto.Type.TYPE_INT32)))
-                .addMessageType(DescriptorProto.newBuilder().setName("BluetoothPairingResponse")
-                    .addField(field("status", 1, FieldDescriptorProto.Type.TYPE_INT32))
-                    .addField(field("already_paired", 2, FieldDescriptorProto.Type.TYPE_BOOL)))
-                .addMessageType(DescriptorProto.newBuilder().setName("BluetoothAuthenticationData")
-                    .addField(field("auth_data", 1, FieldDescriptorProto.Type.TYPE_STRING))
-                    .addField(field("pairing_method", 2, FieldDescriptorProto.Type.TYPE_INT32)))
-                .addMessageType(DescriptorProto.newBuilder().setName("BluetoothAuthenticationResult")
-                    .addField(field("status", 1, FieldDescriptorProto.Type.TYPE_INT32)))
-                .build()
-            Descriptors.FileDescriptor.buildFrom(file, arrayOf()).messageTypes
-        }
-        private val requestDescriptor get() = messageTypes[0]
-        private val responseDescriptor get() = messageTypes[1]
-        private val authDescriptor get() = messageTypes[2]
-        private val resultDescriptor get() = messageTypes[3]
-
-        internal fun pairingResponse(alreadyPaired: Boolean, status: Int = MESSAGE_STATUS_SUCCESS): Message =
-            DynamicMessage.newBuilder(responseDescriptor)
-                .setField(responseDescriptor.findFieldByName("status"), status)
-                .setField(responseDescriptor.findFieldByName("already_paired"), alreadyPaired)
+        internal fun pairingResponse(alreadyPaired: Boolean, status: Int = MESSAGE_STATUS_SUCCESS): MessageLite =
+            Bluetooth.BluetoothPairingResponse.newBuilder()
+                .setStatus(status)
+                .setAlreadyPaired(alreadyPaired)
                 .build()
 
-        internal fun authenticationData(passkey: Int, method: Int): Message =
-            DynamicMessage.newBuilder(authDescriptor)
-                .setField(authDescriptor.findFieldByName("auth_data"), passkey.toString())
-                .setField(authDescriptor.findFieldByName("pairing_method"), method)
+        internal fun authenticationData(passkey: Int, method: Int): MessageLite =
+            Bluetooth.BluetoothAuthenticationData.newBuilder()
+                .setAuthData(passkey.toString())
+                .setPairingMethod(method)
                 .build()
     }
 }

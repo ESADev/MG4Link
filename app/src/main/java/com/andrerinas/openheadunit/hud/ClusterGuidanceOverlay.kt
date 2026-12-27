@@ -56,20 +56,19 @@ internal object ClusterGuidance {
 internal class ClusterGuidanceOverlay(context: Context, private val enabled: () -> Boolean) {
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val thread = HandlerThread("cluster-guidance").also { it.start() }
-    private val io = Handler(thread.looper)
     private val displays = this.context.getSystemService(DisplayManager::class.java)
     private val power = this.context.getSystemService(PowerManager::class.java)
-    private val tabReader = ClusterTabReader(this.context)
 
     @Volatile private var tab: Int? = null
     @Volatile private var tabAtMs = 0L
     @Volatile private var gearRaw: Int? = null
     private var readPending = false
+    private var pollAcquired = false
     private var windows: WindowManager? = null
     private var view: ImageView? = null
     private var side = 0
     private var drawn: Pair<ClusterGuidanceCard.State, Long>? = null
+    private var drawGeneration = 0
     private var running = false
 
     fun start() = main.post {
@@ -82,13 +81,29 @@ internal class ClusterGuidanceOverlay(context: Context, private val enabled: () 
         running = false
         main.removeCallbacks(tick)
         hide()
+        releasePoll()
     }
 
     fun close() = main.post {
         running = false
         main.removeCallbacksAndMessages(null)
         hide()
-        io.post { tabReader.close(); thread.quitSafely() }
+        releasePoll()
+    }
+
+    private fun acquirePoll() {
+        if (!pollAcquired) {
+            pollAcquired = true
+            ClusterPollHub.acquire(context)
+        }
+    }
+
+    private fun releasePoll() {
+        readPending = false
+        if (pollAcquired) {
+            pollAcquired = false
+            ClusterPollHub.release()
+        }
     }
 
     private val tick: Runnable = object : Runnable { override fun run() = tickOnce(this) }
@@ -96,28 +111,48 @@ internal class ClusterGuidanceOverlay(context: Context, private val enabled: () 
     private fun tickOnce(self: Runnable) {
         if (!running) return
         val now = SystemClock.elapsedRealtime()
+        val state = if (enabled() && !ClusterYield.active(ClusterYield.Page.NAVIGATION, now)) ClusterGuidance.current(now) else null
+        if (state == null) {
+            if (view != null) hide()
+            releasePoll()
+            main.postDelayed(self, IDLE_CHECK_MS)
+            return
+        }
+        acquirePoll()
         if (!readPending) {
             readPending = true
-            io.post {
-                tab = tabReader.read()?.also { tabAtMs = SystemClock.elapsedRealtime() }
-                gearRaw = runCatching { com.evsuite.hardware.EVHardware.getGearRaw() }.getOrNull()
+            val posted = ClusterPollHub.postIo(context) {
+                val snap = ClusterPollHub.readSnapshot(context)
+                tab = snap.tab
+                tabAtMs = snap.tabAtMs
+                gearRaw = snap.gearRaw
                 main.post { readPending = false }
             }
+            if (!posted) readPending = false
         }
-        val state = if (enabled() && !ClusterYield.active(ClusterYield.Page.NAVIGATION, now)) ClusterGuidance.current(now) else null
-        val show = state != null && ClusterMapPolicy.visible(tab, now - tabAtMs, gearRaw, power?.isInteractive != false)
+        val show = ClusterMapPolicy.visible(tab, now - tabAtMs, gearRaw, power?.isInteractive != false)
         if (show && view == null) show() else if (!show && view != null) hide()
-        if (show && state != null) draw(state)
+        if (show) draw(state)
         main.postDelayed(self, TICK_MS)
     }
 
-    /** Draws again when the guidance changed, or each minute for the arrival times. */
+    /** Draws off the main thread when the guidance changed, or each minute for the arrival times. */
     private fun draw(state: ClusterGuidanceCard.State) {
         val v = view ?: return
         val minute = System.currentTimeMillis() / 60_000
         if (drawn == state to minute) return
         drawn = state to minute
-        v.setImageBitmap(ClusterGuidanceCard.render(v.context, state, side))
+        val gen = ++drawGeneration
+        val renderSide = side
+        val renderContext = v.context
+        ClusterPollHub.postIo(context) {
+            val bmp = ClusterGuidanceCard.render(renderContext, state, renderSide)
+            main.post {
+                if (gen == drawGeneration && view === v) {
+                    v.setImageBitmap(bmp)
+                }
+            }
+        }
     }
 
     private fun clusterDisplay(): Display? {
@@ -172,5 +207,6 @@ internal class ClusterGuidanceOverlay(context: Context, private val enabled: () 
 
     private companion object {
         const val TICK_MS = 500L
+        const val IDLE_CHECK_MS = 2_000L
     }
 }

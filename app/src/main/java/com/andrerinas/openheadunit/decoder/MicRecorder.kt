@@ -37,9 +37,11 @@ class MicRecorder(private val context: Context) {
         }
     }
 
-    private var threadMicAudioActive = false
-    private var threadMicAudio: Thread? = null
-    var listener: Listener? = null
+    private val stateLock = Any()
+    private var stopGeneration = 0
+    @Volatile private var threadMicAudioActive = false
+    @Volatile private var threadMicAudio: Thread? = null
+    @Volatile var listener: Listener? = null
 
     companion object {
         /** The rate announced to the phone for the microphone channel. */
@@ -121,24 +123,37 @@ class MicRecorder(private val context: Context) {
     }
 
     fun stop() {
-        handler.removeCallbacks(silenceCheck)
-        AppLog.i("MicRecorder: Stopping. Active: $threadMicAudioActive")
-        logLevelAndReset()
-        CarVoicePath.disable(context)
-        
-        threadMicAudioActive = false
-        threadMicAudio?.interrupt()
-        threadMicAudio = null
+        val t: Thread?
+        val rec: AudioRecord?
+        synchronized(stateLock) {
+            stopGeneration++
+            handler.removeCallbacks(silenceCheck)
+            AppLog.i("MicRecorder: Stopping. Active: $threadMicAudioActive")
+            logLevelAndReset()
+            CarVoicePath.disable(context)
 
-        audioRecord?.apply {
+            threadMicAudioActive = false
+            t = threadMicAudio
+            threadMicAudio = null
+            rec = audioRecord
+            audioRecord = null
+            rec?.let {
+                try { it.stop() } catch (_: Exception) {}
+            }
+            t?.interrupt()
+        }
+        // Join outside stateLock so mic_audio's fatal-exit cleanup cannot stall waiting
+        // on stateLock while stop() waits for mic_audio to exit.
+        if (t != null && Thread.currentThread() !== t) {
+            try { t.join(300) } catch (_: InterruptedException) {}
+        }
+        rec?.let {
             try {
-                stop()
-                release()
+                it.release()
             } catch (e: Exception) {
                 AppLog.e("MicRecorder: Error releasing AudioRecord", e)
             }
         }
-        audioRecord = null
     }
 
     private fun micAudioRead(aud_buf: ByteArray, max_len: Int): Int {
@@ -198,8 +213,12 @@ class MicRecorder(private val context: Context) {
 
     @SuppressLint("MissingPermission") // RECORD_AUDIO checked immediately above / in start()
     private fun startRecording(source: Int): Boolean {
-        try {
+        val gen = synchronized(stateLock) {
             if (audioRecord != null) return audioRecord?.state == AudioRecord.STATE_INITIALIZED
+            stopGeneration
+        }
+        var rec: AudioRecord? = null
+        try {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED
             ) {
@@ -211,35 +230,85 @@ class MicRecorder(private val context: Context) {
                 "MicRecorder: Initializing AudioRecord with source: ${getAudioSourceName(source)} ($source), " +
                     "SampleRate: $micSampleRate, BufferSize: $micBufferSize",
             )
-            audioRecord = AudioRecord(
+            val created = AudioRecord(
                 source,
                 micSampleRate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 micBufferSize,
             )
+            rec = created
 
-            if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+            if (created.state != AudioRecord.STATE_INITIALIZED) {
                 AppLog.e("MicRecorder: Failed to initialize AudioRecord")
-                audioRecord?.release()
-                audioRecord = null
+                created.release()
+                rec = null
                 return false
             }
 
-            audioRecord?.startRecording()
+            created.startRecording()
 
-            threadMicAudioActive = true
-            threadMicAudio = Thread({
-                while (threadMicAudioActive) {
-                    micAudioRead(micAudioBuf, micBufferSize)
+            val t = Thread({
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                var consecutiveErrors = 0
+                while (threadMicAudioActive && threadMicAudio === Thread.currentThread()) {
+                    val read = micAudioRead(micAudioBuf, micBufferSize)
+                    if (read <= 0) {
+                        consecutiveErrors++
+                        if (read == AudioRecord.ERROR_DEAD_OBJECT || consecutiveErrors >= 25) {
+                            if (!threadMicAudioActive || threadMicAudio !== Thread.currentThread()) break
+                            AppLog.w("MicRecorder: stopping capture loop after read=$read (errors=$consecutiveErrors)")
+                            synchronized(stateLock) {
+                                if (threadMicAudio !== Thread.currentThread()) return@synchronized
+                                threadMicAudioActive = false
+                                threadMicAudio = null
+                                audioRecord?.let { r ->
+                                    runCatching { r.stop() }
+                                    runCatching { r.release() }
+                                }
+                                audioRecord = null
+                                CarVoicePath.disable(context)
+                            }
+                            break
+                        }
+                        try { Thread.sleep(20) } catch (_: InterruptedException) { break }
+                    } else {
+                        consecutiveErrors = 0
+                    }
                 }
-            }, "mic_audio").apply { start() }
+            }, "mic_audio")
+            val committed = synchronized(stateLock) {
+                if (gen != stopGeneration || audioRecord != null) {
+                    false
+                } else {
+                    audioRecord = created
+                    threadMicAudioActive = true
+                    threadMicAudio = t
+                    true
+                }
+            }
+            if (!committed) {
+                runCatching { created.stop() }
+                runCatching { created.release() }
+                rec = null
+                return false
+            }
+            t.start()
 
             return true
         } catch (e: Exception) {
             AppLog.e("MicRecorder: Error during startRecording", e)
-            audioRecord?.release()
-            audioRecord = null
+            synchronized(stateLock) {
+                if (rec != null && audioRecord === rec) {
+                    audioRecord = null
+                    threadMicAudioActive = false
+                    threadMicAudio = null
+                }
+            }
+            rec?.let { r ->
+                runCatching { r.stop() }
+                runCatching { r.release() }
+            }
             return false
         }
     }

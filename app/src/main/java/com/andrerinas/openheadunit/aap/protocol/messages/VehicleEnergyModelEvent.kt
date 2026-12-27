@@ -3,8 +3,7 @@ package com.andrerinas.openheadunit.aap.protocol.messages
 import com.andrerinas.openheadunit.aap.protocol.proto.Sensors
 import com.andrerinas.openheadunit.vehicle.VehicleEnergyModelEncoder
 import com.google.protobuf.ByteString
-import com.google.protobuf.Message
-import com.google.protobuf.UnknownFieldSet
+import com.google.protobuf.MessageLite
 
 /**
  * Android Auto sensor type 23 — VehicleEnergyModel for Google Maps EV battery display.
@@ -19,17 +18,13 @@ class VehicleEnergyModelEvent(snapshot: VehicleEnergyModelEncoder.Snapshot) :
 class RawVehicleEnergyModelEvent(snapshot: VehicleEnergyModelEncoder.Snapshot) :
     SensorEvent(Sensors.SensorType.RAW_VEHICLE_ENERGY_MODEL_VALUE, makeProto(25, snapshot))
 
-private fun makeProto(fieldNumber: Int, snapshot: VehicleEnergyModelEncoder.Snapshot): Message {
-    val vemBytes = VehicleEnergyModelEncoder.encode(snapshot)
-    val unknown = UnknownFieldSet.newBuilder()
-        .addField(
-            fieldNumber,
-            UnknownFieldSet.Field.newBuilder()
-                .addLengthDelimited(ByteString.copyFrom(vemBytes))
-                .build(),
-        )
-        .build()
-    return Sensors.SensorBatch.newBuilder()
-        .setUnknownFields(unknown)
-        .build()
+private fun makeProto(fieldNumber: Int, snapshot: VehicleEnergyModelEncoder.Snapshot): MessageLite {
+    val vemBytes = ByteString.copyFrom(VehicleEnergyModelEncoder.encode(snapshot))
+    val builder = Sensors.SensorBatch.newBuilder()
+    when (fieldNumber) {
+        23 -> builder.addVehicleEnergyModelData(vemBytes)
+        25 -> builder.addRawVehicleEnergyModel(vemBytes)
+        else -> throw IllegalArgumentException("Unsupported VEM field $fieldNumber")
+    }
+    return builder.build()
 }

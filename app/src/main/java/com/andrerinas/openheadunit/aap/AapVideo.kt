@@ -9,8 +9,8 @@ import java.nio.ByteBuffer
 internal class AapVideo(private val videoDecoder: VideoDecoder, private val settings: Settings, private val onFrameCorrupted: () -> Unit) {
 
     companion object {
-        /** Enough for H.264 at the resolutions most head units negotiate. ~2MB. */
-        private const val INITIAL_BUFFER_BYTES = Messages.DEF_BUFFER_LENGTH * 16
+        /** Typical 1080p H.264 keyframes fit in 256 KB; larger frames grow on demand up to 8 MB. */
+        private const val INITIAL_BUFFER_BYTES = 256 * 1024
 
         /** Ceiling for [ensureCapacity]. ~8MB, which covers H.265 at 4K. */
         private const val MAX_BUFFER_BYTES = Messages.DEF_BUFFER_LENGTH * 64

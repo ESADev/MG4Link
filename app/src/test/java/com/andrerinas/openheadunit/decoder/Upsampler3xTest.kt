@@ -34,4 +34,25 @@ class Upsampler3xTest {
         val peak = out.drop(300).maxOf { abs(it.toInt()) }
         assertTrue("peak $peak", peak in 15_000..17_000)
     }
+
+    @Test
+    fun `circular delay line gives bit-exact output regardless of chunk size`() {
+        val signal = ShortArray(200) { i -> ((i * 7919) % 30000 - 15000).toShort() }
+        val wholeOut = ShortArray(signal.size * 3)
+        Upsampler3x().process(signal, signal.size, wholeOut)
+
+        val chunkedUp = Upsampler3x()
+        val chunkedOut = ShortArray(signal.size * 3)
+        var pos = 0
+        var o = 0
+        while (pos < signal.size) {
+            val n = minOf(7, signal.size - pos)
+            val part = ShortArray(n * 3)
+            chunkedUp.process(signal.copyOfRange(pos, pos + n), n, part)
+            System.arraycopy(part, 0, chunkedOut, o, n * 3)
+            pos += n
+            o += n * 3
+        }
+        assertTrue(wholeOut.contentEquals(chunkedOut))
+    }
 }

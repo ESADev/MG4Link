@@ -134,15 +134,22 @@ class AapService : Service(), UsbReceiver.Listener {
         }
     }
 
-    private var lastAaMediaMetadata: MediaPlayback.MediaMetaData? = null
+    @Volatile private var lastAaMediaMetadata: MediaPlayback.MediaMetaData? = null
     /** Title, cover and play state for the stock SAIC launcher (MG4 Dash reads the MediaSession). */
-    private val allgoMediaCard by lazy { AllgoMediaCardBridge(this) }
-    private var lastAaPlaybackPositionMs: Long = 0L
-    private var lastAaPlaybackIsPlaying: Boolean? = null
-    private var mediaSessionIsPlaying = false
-    private var mediaMetadataDecodeJob: Job? = null
+    @Volatile private var allgoMediaCardInitialized = false
+    private val allgoMediaCard by lazy {
+        allgoMediaCardInitialized = true
+        AllgoMediaCardBridge(applicationContext)
+    }
+    @Volatile private var lastAaPlaybackPositionMs: Long = 0L
+    @Volatile private var lastAaPlaybackIsPlaying: Boolean? = null
+    @Volatile private var mediaSessionIsPlaying = false
+    @Volatile private var mediaMetadataDecodeJob: Job? = null
     /** Decoded on a background thread in [scheduleApplyAaMediaMetadata]; reused for notification updates on position ticks. */
-    private var cachedAaAlbumArtBitmap: Bitmap? = null
+    @Volatile private var cachedAaAlbumArtBitmap: Bitmap? = null
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val playbackStatusDispatcher = Dispatchers.Default.limitedParallelism(1)
+    @Volatile private var consecutiveIdlePokes = 0
     private var settingsPrefs: SharedPreferences? = null
     private val settings: Settings by lazy { App.provide(this).settings }
 
@@ -174,7 +181,11 @@ class AapService : Service(), UsbReceiver.Listener {
 
     private val settingsPreferenceListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == Settings.KEY_LOG_SOURCE || key == Settings.KEY_LOG_LEVEL || key == Settings.KEY_LOG_CAPTURE_ENABLED) {
+            if (key == Settings.KEY_LOG_SOURCE ||
+                key == Settings.KEY_LOG_LEVEL ||
+                key == Settings.KEY_LOG_CAPTURE_ENABLED ||
+                key == Settings.KEY_LOG_CAPTURE_ENABLED_V2
+            ) {
                 serviceScope.launch(Dispatchers.IO) {
                     try {
                         syncLogBackendState()
@@ -182,6 +193,10 @@ class AapService : Service(), UsbReceiver.Listener {
                         AppLog.e("LogExporter: failed to sync state", e)
                     }
                 }
+            }
+
+            if (key == "abrp-enabled") {
+                com.andrerinas.openheadunit.vehicle.AbrpUploader.sync(this@AapService)
             }
 
             if (key == Settings.KEY_MEDIA_VOLUME_OFFSET || key == Settings.KEY_ASSISTANT_VOLUME_OFFSET || key == Settings.KEY_NAVIGATION_VOLUME_OFFSET) {
@@ -464,20 +479,36 @@ class AapService : Service(), UsbReceiver.Listener {
         }
     }
 
+    @Volatile private var mediaSessionEpoch = 0L
+
     private fun onAaPlaybackStatusFromPhone(status: MediaPlayback.MediaPlaybackStatus) {
         if (isDestroying) return
-        if (status.hasPlaybackSeconds()) {
-            lastAaPlaybackPositionMs = status.playbackSeconds.protoUint32ToLong() * 1000L
+        val epoch = mediaSessionEpoch
+        // Serialize MediaSession / Notification Binder IPC off AapTransport:Poll on a single-concurrency
+        // dispatcher so 1 Hz playback ticks never stall packet reception or reorder back-to-back states.
+        serviceScope.launch(playbackStatusDispatcher) {
+            if (isDestroying || !commManager.isConnected || mediaSessionEpoch != epoch) return@launch
+            if (status.hasPlaybackSeconds()) {
+                lastAaPlaybackPositionMs = status.playbackSeconds.protoUint32ToLong() * 1000L
+            }
+            val wasPlaying = lastAaPlaybackIsPlaying
+            val isPlayingFromStatus = resolveIsPlayingFromStatus(status)
+            lastAaPlaybackIsPlaying = isPlayingFromStatus
+            mediaSessionIsPlaying = isPlayingFromStatus
+            if (!settings.musicViaBluetooth) {
+                if (wasPlaying == true && !isPlayingFromStatus) {
+                    commManager.flushMediaForTrackChange()
+                } else if (wasPlaying != true && isPlayingFromStatus) {
+                    commManager.unsilenceMedia()
+                }
+            }
+            if (isDestroying || !commManager.isConnected || mediaSessionEpoch != epoch) return@launch
+            clusterMedia.onStatus(isPlayingFromStatus,
+                if (status.hasPlaybackSeconds()) status.playbackSeconds.protoUint32ToLong() else null)
+            if (isPlayingFromStatus) scheduleMusicAudioRecovery()
+            updateMediaSessionState(isPlayingFromStatus)
+            lastAaMediaMetadata?.let { updateMediaNotification(it) }
         }
-        val isPlayingFromStatus = resolveIsPlayingFromStatus(status)
-        lastAaPlaybackIsPlaying = isPlayingFromStatus
-        clusterMedia.onStatus(isPlayingFromStatus,
-            if (status.hasPlaybackSeconds()) status.playbackSeconds.protoUint32ToLong() else null)
-        if (isPlayingFromStatus == true) scheduleMusicAudioRecovery()
-        mediaSessionIsPlaying = isPlayingFromStatus
-
-        updateMediaSessionState(isPlayingFromStatus)
-        lastAaMediaMetadata?.let { updateMediaNotification(it) }
     }
 
     private fun resolveIsPlayingFromStatus(status: MediaPlayback.MediaPlaybackStatus): Boolean {
@@ -527,7 +558,7 @@ class AapService : Service(), UsbReceiver.Listener {
                 return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             }
             var sampleSize = 1
-            val maxDim = 720
+            val maxDim = 320
             while (opts.outWidth / sampleSize > maxDim || opts.outHeight / sampleSize > maxDim) {
                 sampleSize *= 2
             }
@@ -887,7 +918,6 @@ class AapService : Service(), UsbReceiver.Listener {
         }
         PhoneProfiles.listen(this, phoneSettingsListener)
 
-        AppLog.init(settings, this)
         syncLogBackendState()
         com.andrerinas.openheadunit.utils.AllgoPackage.removeOldPackage(this)
 
@@ -1128,6 +1158,7 @@ class AapService : Service(), UsbReceiver.Listener {
      */
     private fun onConnected() {
         joinFailures = 0
+        consecutiveIdlePokes = 0
         if (!commManager.isWirelessSession) usbTakesTheRadio()
         else if (settings.keepCarWifi) watchSharedClient()
         isSwitchingToAccessory.set(false)
@@ -1301,19 +1332,6 @@ class AapService : Service(), UsbReceiver.Listener {
      * silence. So the source is checked again a few seconds later, while the music still plays.
      */
     /**
-     * After next / previous, the old track's audio still buffered here (Wi-Fi jitter buffer plus the
-     * AudioTrack, 1–2 s) would play before the new one. Dropped shortly after the key, once the
-     * phone has stopped sending the old track.
-     */
-    private fun flushSkippedTrackAudio() {
-        if (settings.musicViaBluetooth) return
-        serviceScope.launch {
-            delay(TRACK_SKIP_FLUSH_DELAY_MS)
-            commManager.flushMediaForTrackChange()
-        }
-    }
-
-    /**
      * A PLAY aimed at this app (steering wheel, launcher handing the source back): undo a car focus
      * loss the phone was told about, and take the car's source back, so the phone restarts at once.
      */
@@ -1465,10 +1483,6 @@ class AapService : Service(), UsbReceiver.Listener {
                             // Send a complete click sequence (press + release) immediately
                             commManager.sendKey(keyEvent.keyCode, true, keyEvent.downTime, "mediasession")
                             commManager.sendKey(keyEvent.keyCode, false, keyEvent.downTime, "mediasession")
-                            if (keyEvent.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_NEXT ||
-                                keyEvent.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
-                                flushSkippedTrackAudio()
-                            }
                             return true
                         }
 
@@ -1498,14 +1512,12 @@ class AapService : Service(), UsbReceiver.Listener {
                     AppLog.i("MediaSession: Processing transport control action = KEYCODE_MEDIA_NEXT")
                     commManager.sendKey(android.view.KeyEvent.KEYCODE_MEDIA_NEXT, true, null, "transport-control")
                     commManager.sendKey(android.view.KeyEvent.KEYCODE_MEDIA_NEXT, false, null, "transport-control")
-                    flushSkippedTrackAudio()
                 }
 
                 override fun onSkipToPrevious() {
                     AppLog.i("MediaSession: Processing transport control action = KEYCODE_MEDIA_PREVIOUS")
                     commManager.sendKey(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS, true, null, "transport-control")
                     commManager.sendKey(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS, false, null, "transport-control")
-                    flushSkippedTrackAudio()
                 }
 
                 override fun onStop() {
@@ -1651,19 +1663,33 @@ class AapService : Service(), UsbReceiver.Listener {
         if (!isDestroying) updateNotification()
         mediaMetadataDecodeJob?.cancel()
         mediaMetadataDecodeJob = null
+        val disconnectEpoch = ++mediaSessionEpoch
         lastAaMediaMetadata = null
-        allgoMediaCard.sessionEnded()
         lastAaPlaybackPositionMs = 0L
         lastAaPlaybackIsPlaying = null
+        mediaSessionIsPlaying = false
         cachedAaAlbumArtBitmap = null
         mediaNotification.cancel()
-        applyPlaceholderMediaMetadata()
         // Keep MediaSession alive across disconnect/reconnect cycles.
         // Only deactivate it — do NOT release it. A released session can no longer
         // receive media button events, which means the keymap stops working until
         // the next connection. OpenHU keeps its session alive the entire service lifetime.
         safeMediaSessionCall { it.isActive = false }
         updateMediaSessionState(false)
+        allgoMediaCard.sessionEnded()
+        applyPlaceholderMediaMetadata()
+        // FIFO fence on the single-thread playbackStatusDispatcher so any in-flight status tick
+        // finishes before this final stopped state is enforced, without blocking Main on Binder IPC.
+        serviceScope.launch(playbackStatusDispatcher) {
+            if (!isDestroying && !commManager.isConnected && mediaSessionEpoch == disconnectEpoch) {
+                lastAaPlaybackPositionMs = 0L
+                lastAaPlaybackIsPlaying = null
+                mediaSessionIsPlaying = false
+                mediaNotification.cancel()
+                updateMediaSessionState(false)
+                clusterMedia.clear()
+            }
+        }
         if (state.isUserExit) {
             // Stop probing immediately on Main before any coroutine runs so a waking probe cannot reconnect.
             phoneHotspotClient?.stop()
@@ -2163,11 +2189,13 @@ class AapService : Service(), UsbReceiver.Listener {
         com.andrerinas.openheadunit.vehicle.AbrpUploader.stop()
         AppLog.i("AapService destroying... (wakeLock held=${bootWakeLock?.isHeld == true})")
         isDestroying = true
+        mediaSessionEpoch++
         clusterMedia.close()
         clusterMap.close()
         clusterGuidance.close()
         mediaMetadataDecodeJob?.cancel()
         cachedAaAlbumArtBitmap = null
+        if (allgoMediaCardInitialized) allgoMediaCard.close()
         mediaNotification.cancel()
         commManager.onAaMediaMetadata = null
         commManager.onAaPlaybackStatus = null
@@ -2260,6 +2288,7 @@ class AapService : Service(), UsbReceiver.Listener {
                 setPackage(packageName)
             })
             isDestroying = true
+        mediaSessionEpoch++
             if (commManager.isConnected) commManager.disconnect(sendByeBye = true)
             stopForeground(true)
             stopSelf()
@@ -3921,6 +3950,7 @@ class AapService : Service(), UsbReceiver.Listener {
 
     private fun startPhoneReconnectWatchdog() {
         phoneReconnectJob?.cancel()
+        consecutiveIdlePokes = 0
         phoneReconnectJob = serviceScope.launch {
             var first = true
             while (isActive) {
@@ -3928,28 +3958,53 @@ class AapService : Service(), UsbReceiver.Listener {
                 // itself otherwise waits a full interval. Not earlier than this, so a car that
                 // does reconnect it has time to, and a poke never takes its hands-free link.
                 // The first delay is an advanced setting: cars that never reconnect it can call at once.
-                delay(if (first) settings.firstPhoneCallDelaySeconds * 1000L else PHONE_RECONNECT_INTERVAL_MS)
+                val waitMs = when {
+                    first -> settings.firstPhoneCallDelaySeconds * 1000L
+                    consecutiveIdlePokes >= 6 -> PHONE_RECONNECT_INTERVAL_MS * 3
+                    consecutiveIdlePokes >= 3 -> PHONE_RECONNECT_INTERVAL_MS * 2
+                    else -> PHONE_RECONNECT_INTERVAL_MS
+                }
+                delay(waitMs)
                 first = false
                 val settings = App.provide(this@AapService).settings
-                if (!wirelessEnabled() || userExitedAA || wifiHandedBackOnExit) continue
+                if (!wirelessEnabled() || userExitedAA || wifiHandedBackOnExit) {
+                    consecutiveIdlePokes = 0
+                    continue
+                }
                 // "Start with the car: No": no calls to the phone unless MG4Link was opened (#27).
-                if (!wirelessWanted()) continue
-                if (commManager.isBusy || nativeAaPokeJob?.isActive == true) continue
+                if (!wirelessWanted()) {
+                    consecutiveIdlePokes = 0
+                    continue
+                }
+                if (commManager.isBusy || nativeAaPokeJob?.isActive == true) {
+                    consecutiveIdlePokes = 0
+                    continue
+                }
                 // Not the phones whose own settings keep them off wireless now (#90).
                 val phones = settings.autoStartBluetoothDeviceMacs.filter { mayCallPhone(it) }
-                if (phones.isEmpty()) continue
+                if (phones.isEmpty()) {
+                    consecutiveIdlePokes = 0
+                    continue
+                }
                 val linked = try {
                     val here = BluetoothHelper.connectedBondedDevices(this@AapService).map { it.address }
                     com.andrerinas.openheadunit.connection.PhonePriority.pick(phones, here) != null
                 } catch (_: SecurityException) {
                     true
                 }
-                if (linked) continue
+                if (linked) {
+                    consecutiveIdlePokes = 0
+                    continue
+                }
                 // None of them is here: wake them in turn, the preferred one first.
                 val mac = phones[watchdogTurn++ % phones.size]
                 // connectedBondedDevices can miss a phone that has just come back; a Bluetooth
                 // connect in the last few minutes means the handshake is under way, so let it run.
-                if (BluetoothWakePolicy.recentPhoneConnect(SystemClock.elapsedRealtime(), lastPhoneBtConnectMs, RECENT_BT_CONNECT_MS)) continue
+                if (BluetoothWakePolicy.recentPhoneConnect(SystemClock.elapsedRealtime(), lastPhoneBtConnectMs, RECENT_BT_CONNECT_MS)) {
+                    consecutiveIdlePokes = 0
+                    continue
+                }
+                consecutiveIdlePokes++
                 AppLog.i("AapService: remembered phone $mac is not linked and no session is up — poking it again")
                 lastWatchdogPokeMs = SystemClock.elapsedRealtime()
                 scheduleNativeAaPoke(mac, reason = "reconnect watchdog")
@@ -4099,7 +4154,6 @@ class AapService : Service(), UsbReceiver.Listener {
         // Keep climate on: the session winds down before the hotspot goes off.
         private const val CLIMATE_HOLD_RELEASE_DELAY_MS = 3_000L
         private const val RECENT_BT_CONNECT_MS = 180_000L
-        private const val TRACK_SKIP_FLUSH_DELAY_MS = 250L
         private val CLAIM_CHECK_DELAYS_MS = longArrayOf(3_000L, 5_000L)
         private const val RELAY_ANNOUNCE_MS = 30_000L
         private const val HANDS_FREE_RESTORE_DELAY_MS = 5_000L

@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">Abre as configurações rápidas do carro (aquecimento…) deslizando de cima para baixo sobre o Android Auto. No SWI68, o aviso de chamada do carro volta a aparecer sobre o Android Auto. Desativado: use o menu de atalhos do MG4 Dash.</string>
     <string name="dset_video_res">Resolução de vídeo</string>
     <string name="dset_video_res_summary">Escolha 720p se o Android Auto conectar, mas a imagem não aparecer. A alteração se aplica na próxima conexão.</string>
+    <string name="dset_video_fps">Taxa de quadros do vídeo</string>
+    <string name="dset_video_fps_summary">60 fps deixa o vídeo mais fluido (melhor via USB ou Wi-Fi 5 GHz), mas usa mais recursos do celular e banda Wi-Fi. Aplica na próxima conexão.</string>
 </resources>

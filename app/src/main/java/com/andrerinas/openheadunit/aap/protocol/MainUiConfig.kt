@@ -1,7 +1,6 @@
 package com.andrerinas.openheadunit.aap.protocol
 
 import com.andrerinas.openheadunit.aap.protocol.proto.Media
-import com.google.protobuf.UnknownFieldSet
 
 /**
  * The UI config of the car's own screen: what the phone is told at the start of a session and on
@@ -17,7 +16,7 @@ import com.google.protobuf.UnknownFieldSet
  */
 object MainUiConfig {
 
-    /** VideoConfiguration field 11, which control.proto does not declare. */
+    /** VideoConfiguration field 11 (`ui_config`). */
     const val VIDEO_CONFIGURATION_FIELD = 11
 
     fun withMargins(left: Int, top: Int, right: Int, bottom: Int): Media.UiConfig =
@@ -45,14 +44,4 @@ object MainUiConfig {
         val (left, top, right, bottom) = split(widthMargin, heightMargin)
         return withMargins(left, top, right, bottom)
     }
-
-    fun videoConfigurationField(widthMargin: Int, heightMargin: Int): UnknownFieldSet =
-        UnknownFieldSet.newBuilder()
-            .addField(
-                VIDEO_CONFIGURATION_FIELD,
-                UnknownFieldSet.Field.newBuilder()
-                    .addLengthDelimited(fromVideoMargins(widthMargin, heightMargin).toByteString())
-                    .build(),
-            )
-            .build()
 }

@@ -59,7 +59,7 @@ class SoftApCredentialsProvider(
 
     companion object {
         /** How often to look for the access point while waiting for it to come up. */
-        private const val POLL_INTERVAL_MS = 1_000L
+        private const val POLL_INTERVAL_MS = 200L
 
         /** How long to keep looking before giving up and saying so. */
         private const val RESOLVE_BUDGET_MS = 30_000L
@@ -102,8 +102,10 @@ class SoftApCredentialsProvider(
     @Volatile private var lastSwitchOnAt: Long? = null
     @Volatile private var stuckRestarts = 0
 
-    /** So the once-per-second poll reports "nothing here" once, not thirty times. */
+    /** So the 200 ms poll reports "nothing here" or "AP off on non-AP iface" once, not 5x/sec. */
     @Volatile private var reportedNoInterface = false
+    @Volatile private var lastLoggedNonApKey: String? = null
+    @Volatile private var lastLoggedMultiIfaceKey: String? = null
 
     /**
      * When [start] was called, so the budget below measures the run rather than one look.
@@ -395,13 +397,17 @@ class SoftApCredentialsProvider(
             return null
         }
         if (eligible.size > 1) {
-            // More than one survivor means the name decided it, which is a guess. Nothing else
-            // reports having guessed, and picking wrong hands the phone an unreachable address.
-            AppLog.w(
-                "SoftApCredentials: More than one interface could be the access point — " +
-                    eligible.joinToString { "${it.name} (${it.siteLocalIpv4})" } +
-                    " — choosing ${picked.name} by name."
-            )
+            val multiKey = eligible.joinToString { "${it.name}:${it.siteLocalIpv4}" }
+            if (lastLoggedMultiIfaceKey != multiKey) {
+                lastLoggedMultiIfaceKey = multiKey
+                // More than one survivor means the name decided it, which is a guess. Nothing else
+                // reports having guessed, and picking wrong hands the phone an unreachable address.
+                AppLog.w(
+                    "SoftApCredentials: More than one interface could be the access point — " +
+                        eligible.joinToString { "${it.name} (${it.siteLocalIpv4})" } +
+                        " — choosing ${picked.name} by name."
+                )
+            }
         }
         return picked
     }
@@ -409,6 +415,25 @@ class SoftApCredentialsProvider(
     /** Resolves the rest of the credentials for [iface] and hands them over. */
     private suspend fun publish(iface: ApInterfaceCandidate, generation: Long): SoftApCredentialsAttempt {
         val ip = iface.siteLocalIpv4 ?: return SoftApCredentialsAttempt.NO_AP_YET
+
+        // Fast-check SoftAP state before reading system config and emitting diagnostic logs so
+        // 200 ms polling on a non-AP interface (e.g. modem bridge) while AP is OFF does not spam logs.
+        val apState = SoftApStateReader.read(context)
+        if (!NativeCredentialsPolicy.shouldPublishCredentials(apState)) {
+            val nonApKey = "${iface.name}:$ip:$apState"
+            if (lastLoggedNonApKey != nonApKey) {
+                lastLoggedNonApKey = nonApKey
+                AppLog.i("SoftApCredentials: SoftApState=$apState")
+                AppLog.w(
+                    "SoftApCredentials: the system reports no access point running, so ${iface.name} " +
+                        "($ip) is some other network — a modem bridge or a wired link will look just " +
+                        "like this. Not handing the phone a network that is not on air. Switch the " +
+                        "hotspot on, or name the interface by hand if you know it is up."
+                )
+            }
+            return SoftApCredentialsAttempt.NO_AP_YET
+        }
+        lastLoggedNonApKey = null
 
         // Always try the live SoftAP configuration when the platform allows it (DiPlay): a
         // saved settings password goes stale when the vehicle UI changes the hotspot passphrase.
@@ -459,17 +484,7 @@ class SoftApCredentialsProvider(
             AppLog.w("SoftApCredentials: No passphrase for '$ssid'. An open network will be refused by the phone; set one by hand if this fails.")
         }
 
-        val apState = SoftApStateReader.read(context)
         AppLog.i("SoftApCredentials: SoftApState=$apState")
-        if (!NativeCredentialsPolicy.shouldPublishCredentials(apState)) {
-            AppLog.w(
-                "SoftApCredentials: the system reports no access point running, so ${iface.name} " +
-                    "($ip) is some other network — a modem bridge or a wired link will look just " +
-                    "like this. Not handing the phone a network that is not on air. Switch the " +
-                    "hotspot on, or name the interface by hand if you know it is up."
-            )
-            return SoftApCredentialsAttempt.NO_AP_YET
-        }
         if (apState == SoftApState.UNKNOWN) {
             AppLog.i("SoftApCredentials: This device does not let apps read the hotspot state; proceeding without confirming the access point is up.")
         }

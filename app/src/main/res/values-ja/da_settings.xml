@@ -99,4 +99,6 @@
     <string name="dset_car_pulldown_summary">Android Auto 上で上から下にスワイプすると、車のクイック設定（暖房など）が開きます。SWI68 では車の着信バナーが再び Android Auto 上に表示されます。オフ：代わりに MG4 Dash のショートカットメニューを使います。</string>
     <string name="dset_video_res">映像の解像度</string>
     <string name="dset_video_res_summary">Android Auto が接続されても映像が表示されない場合は、720p を選択してください。次の接続時に適用されます。</string>
+    <string name="dset_video_fps">映像のフレームレート</string>
+    <string name="dset_video_fps_summary">60 fps は映像がより滑らかになりますが（USB または 5 GHz Wi-Fi 推奨）、スマートフォンと Wi-Fi の負荷が増えます。次の接続時に適用されます。</string>
 </resources>

@@ -126,10 +126,18 @@ class Settings(private val context: Context, private val store: SharedPreference
             prefs.edit().putInt("night-mode", nightMode.value).apply()
         }
 
+    @Volatile private var cachedKeyCodesRaw: Set<String>? = null
+    @Volatile private var cachedKeyCodes: Map<Int, Int>? = null
+
     var keyCodes: MutableMap<Int, Int>
         get() {
-            val set = prefs.getStringSet("key-codes", mutableSetOf())!!
-            val map = mutableMapOf<Int, Int>()
+            val set = prefs.getStringSet("key-codes", null)
+            if (set.isNullOrEmpty()) return mutableMapOf()
+            val cached = cachedKeyCodes
+            if (cached != null && set == cachedKeyCodesRaw) {
+                return HashMap(cached)
+            }
+            val map = HashMap<Int, Int>(set.size)
             // "from-to", either may be negative ("-1-5"). An entry that does not read (left by an
             // older version) is skipped instead of throwing at every steering wheel key press.
             set.forEach { entry ->
@@ -137,11 +145,15 @@ class Settings(private val context: Context, private val store: SharedPreference
                 val from = codes.groupValues[1].toIntOrNull() ?: return@forEach
                 map[from] = codes.groupValues[2].toIntOrNull() ?: return@forEach
             }
-            return map
+            cachedKeyCodesRaw = HashSet(set)
+            cachedKeyCodes = map
+            return HashMap(map)
         }
         set(codesMap) {
-            val list: List<String> = codesMap.map { "${it.key}-${it.value}" }
-            prefs.edit().putStringSet("key-codes", list.toSet()).apply()
+            val set = codesMap.map { "${it.key}-${it.value}" }.toSet()
+            cachedKeyCodesRaw = set
+            cachedKeyCodes = HashMap(codesMap)
+            prefs.edit().putStringSet("key-codes", set).apply()
         }
 
     var exporterLogLevel: LogExporter.LogLevel
@@ -749,10 +761,13 @@ class Settings(private val context: Context, private val store: SharedPreference
         set(value) { prefs.edit().putString("head-unit-model", value).apply() }
 
     /**
-     * 30 frames per second for everyone (no choice since 2.2.8): half the frames for the phone to
-     * encode and send over Wi-Fi, smooth enough in a car. The former choice of 60 is ignored.
+     * 30 frames per second by default (half the frames to encode and send over Wi-Fi, smooth enough
+     * in a car). Optional 60 fps is exposed in Display → Advanced settings under a new key so
+     * legacy pre-2.2.8 "fps-limit" values remain ignored and upgrades stay at 30 fps.
      */
-    val fpsLimit: Int get() = 30
+    var fpsLimit: Int
+        get() = if (prefs.getInt(KEY_FPS_LIMIT, 30) == 60) 60 else 30
+        set(value) { prefs.edit().putInt(KEY_FPS_LIMIT, if (value == 60) 60 else 30).apply() }
 
     // One-shot: the wizard changed the rendering backend, so on the next projection we ask the user
     // to confirm the picture is visible (a wrong renderer can leave a black screen while audio still
@@ -1116,6 +1131,7 @@ class Settings(private val context: Context, private val store: SharedPreference
         // (SurfaceView, Auto DPI→227@1080p, 30 fps) instead of keeping TextureView/60 fps.
         const val KEY_VIEW_MODE = "view-mode-allgo"
         const val KEY_DPI_PIXEL_DENSITY = "dpi-pixel-density-allgo"
+        const val KEY_FPS_LIMIT = "fps-limit-v2"
         /** Display settings kept for each phone (#90), see PhoneProfiles. */
         const val KEY_PHONE_PROFILES = "phone-profiles"
         /** A new key: the one of the temporary 2.2.8 option ("cluster-edge-fade") may still hold false. */

@@ -5,7 +5,6 @@ import com.andrerinas.openheadunit.aap.protocol.proto.Control
 import com.andrerinas.openheadunit.aap.protocol.proto.Input
 import com.andrerinas.openheadunit.aap.protocol.proto.Media
 import com.andrerinas.openheadunit.utils.AppLog
-import com.google.protobuf.UnknownFieldSet
 
 /**
  * The instrument cluster display Android Auto draws a reduced map for (#77), declared for the
@@ -34,12 +33,8 @@ object ClusterSinkProbe {
     fun owns(channel: Int) = channel == CHANNEL || channel == INPUT_CHANNEL
     private const val MAIN_VIDEO_CHANNEL = 2
 
-    // MediaSinkService fields control.proto does not declare, sent as unknown fields:
-    // 6 display_id, 7 display_type (0 main, 1 cluster, 2 auxiliary).
-    private const val FIELD_DISPLAY_ID = 6
-    private const val FIELD_DISPLAY_TYPE = 7
-    private const val DISPLAY_ID = 1L
-    private const val DISPLAY_TYPE_CLUSTER = 1L
+    private const val DISPLAY_ID = 1
+    private const val DISPLAY_TYPE_CLUSTER = 1
 
     /** The density the cluster display is declared with: the map's text is drawn at 1:1 with it. */
     const val DENSITY = 160
@@ -112,40 +107,22 @@ object ClusterSinkProbe {
     /** Called when the session that declared it ends (the tile's reason goes with it, MG4Dash #164). */
     @Volatile var onEnded: (() -> Unit)? = null
 
-    // VideoConfiguration fields control.proto does not declare: 7 viewing_distance (mm),
-    // 9 real_density, 11 ui_config.
-    private fun videoExtras(layout: ClusterGeometry.Layout, theme: Long, density: Int): UnknownFieldSet {
-        fun varint(v: Long) = UnknownFieldSet.Field.newBuilder().addVarint(v).build()
-        return UnknownFieldSet.newBuilder()
-            .addField(7, varint(300))
-            .addField(9, varint(density.toLong()))
-            .addField(11, UnknownFieldSet.Field.newBuilder().addLengthDelimited(uiConfig(layout, theme).toByteString()).build())
-            .build()
-    }
-
     /**
      * VideoConfiguration field 11, UiConfig: 1 margins (Insets: 1 top, 2 bottom, 3 left, 4 right),
      * 4 ui_theme.
-     *
-     * The margins here are what gives the picture its size: the phone draws in the frame less these
-     * margins, at (left, top). Without them it ignores the older margin fields (3 and 4) and draws
-     * the whole frame, and a tile then shows the middle of a wider map with its sides cut. That is
-     * what happened when they were taken out of this message on 2026-11-29; measured since on the
-     * phone for every tile size.
      */
-    internal fun uiConfig(layout: ClusterGeometry.Layout, theme: Long): UnknownFieldSet {
-        fun varint(v: Long) = UnknownFieldSet.Field.newBuilder().addVarint(v).build()
-        val margins = UnknownFieldSet.newBuilder()
-            .addField(1, varint(layout.top.toLong()))
-            .addField(2, varint(layout.bottom.toLong()))
-            .addField(3, varint(layout.left.toLong()))
-            .addField(4, varint(layout.right.toLong()))
+    internal fun uiConfig(layout: ClusterGeometry.Layout, theme: Long): Media.UiConfig =
+        Media.UiConfig.newBuilder()
+            .setMargins(
+                Media.Insets.newBuilder()
+                    .setTop(layout.top)
+                    .setBottom(layout.bottom)
+                    .setLeft(layout.left)
+                    .setRight(layout.right)
+                    .build()
+            )
+            .setUiTheme(theme.toInt())
             .build()
-        return UnknownFieldSet.newBuilder()
-            .addField(1, UnknownFieldSet.Field.newBuilder().addLengthDelimited(margins.toByteString()).build())
-            .addField(4, varint(theme))
-            .build()
-    }
 
     /** Called while the service discovery response is built; adds the sink when enabled. */
     fun declare(
@@ -178,36 +155,29 @@ object ClusterSinkProbe {
                 setMarginWidth(layout.marginWidth)
                 setMarginHeight(layout.marginHeight)
                 setDecoderAdditionalDepth(0)
+                setViewingDistance(300)
                 setPixelAspectRatioE4(10000)
+                setRealDensity(density)
                 setVideoCodecType(Media.MediaCodecType.MEDIA_CODEC_VIDEO_H264_BP)
-                mergeUnknownFields(videoExtras(layout, theme, density))
+                setUiConfig(uiConfig(layout, theme))
             })
-            mergeUnknownFields(
-                UnknownFieldSet.newBuilder()
-                    .addField(FIELD_DISPLAY_ID, UnknownFieldSet.Field.newBuilder().addVarint(DISPLAY_ID).build())
-                    .addField(FIELD_DISPLAY_TYPE, UnknownFieldSet.Field.newBuilder().addVarint(DISPLAY_TYPE_CLUSTER).build())
-                    .build(),
-            )
+            setDisplayId(DISPLAY_ID)
+            setDisplayType(DISPLAY_TYPE_CLUSTER)
         }.build()
         // The main screen said explicitly: display 0, type MAIN, as a recent head unit does.
         val main = services.indexOfFirst { it.id == MAIN_VIDEO_CHANNEL && it.hasMediaSinkService() }
         if (main >= 0) {
             val video = services[main]
-            services[main] = video.toBuilder().setMediaSinkService(video.mediaSinkService.toBuilder().mergeUnknownFields(
-                UnknownFieldSet.newBuilder()
-                    .addField(FIELD_DISPLAY_ID, UnknownFieldSet.Field.newBuilder().addVarint(0).build())
-                    .addField(FIELD_DISPLAY_TYPE, UnknownFieldSet.Field.newBuilder().addVarint(0).build())
-                    .build(),
-            )).build()
+            services[main] = video.toBuilder().setMediaSinkService(
+                video.mediaSinkService.toBuilder()
+                    .setDisplayId(0)
+                    .setDisplayType(0)
+            ).build()
         }
         services.add(Control.Service.newBuilder().setId(CHANNEL).setMediaSinkService(sink).build())
         val input = Control.Service.InputSourceService.newBuilder().apply {
             CLUSTER_KEYCODES.forEach { addKeycodesSupported(it) }
-            mergeUnknownFields(
-                UnknownFieldSet.newBuilder()
-                    .addField(FIELD_INPUT_DISPLAY_ID, UnknownFieldSet.Field.newBuilder().addVarint(DISPLAY_ID).build())
-                    .build(),
-            )
+            setDisplayId(DISPLAY_ID)
         }.build()
         services.add(Control.Service.newBuilder().setId(INPUT_CHANNEL).setInputSourceService(input).build())
         stats = ClusterProbeStats(nowMs)

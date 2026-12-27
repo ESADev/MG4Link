@@ -48,23 +48,36 @@ class UsbAccessoryConnection(private val usbMgr: UsbManager, private val device:
         if (usbDeviceConnection != null) {
             disconnect()
         }
+        var openError: UsbOpenException? = null
+        var endpointFailed = false
         synchronized(sStateLock) {
             try {
                 usbOpen(device)
             } catch (e: UsbOpenException) {
-                disconnect()
-                throw e
+                openError = e
+                return@synchronized
             }
 
             val ret = initEndpoint()
             if (ret < 0) {
-                disconnect()
-                return false
+                endpointFailed = true
+                return@synchronized
             }
 
+            internalBufferPos = 0
+            internalBufferAvailable = 0
             usbDeviceConnected = UsbDeviceCompat(device)
-            return true
         }
+        // Call disconnect() outside sStateLock so releaseInterface()/close() never hold the lock.
+        if (openError != null) {
+            disconnect()
+            throw openError!!
+        }
+        if (endpointFailed) {
+            disconnect()
+            return false
+        }
+        return true
     }
 
     @Throws(UsbOpenException::class)
@@ -158,32 +171,35 @@ class UsbAccessoryConnection(private val usbMgr: UsbManager, private val device:
     }
 
     override fun disconnect() {
+        // Atomically capture and clear connection state under sStateLock first so a concurrent
+        // connect() cannot have its freshly opened handles closed or nulled by this teardown.
+        val connection: UsbDeviceConnection?
+        val iface: UsbInterface?
+        val connected: UsbDeviceCompat?
+        synchronized(sStateLock) {
+            connection = usbDeviceConnection
+            iface = usbInterface
+            connected = usbDeviceConnected
+            endpointIn = null
+            endpointOut = null
+            usbDeviceConnection = null
+            usbInterface = null
+            usbDeviceConnected = null
+        }
+
+        if (connected != null) {
+            AppLog.i(connected.toString())
+        }
         // Releasing the interface makes the kernel cancel the transfers in flight, so sendBlocking
         // and recvBlocking return at once. close() alone does not: the interface stays claimed until
         // the last transfer ends, and the next connection cannot claim it. Outside the lock and
         // before close(), which makes the release impossible.
-        val connection = usbDeviceConnection
-        val iface = usbInterface
-        val released = connection != null && iface != null &&
-            try { connection.releaseInterface(iface) } catch (_: Exception) { false }
-        connection?.close()
-
-        synchronized(sStateLock) {
-            if (usbDeviceConnected != null) {
-                AppLog.i(usbDeviceConnected!!.toString())
-            }
-            endpointIn = null
-            endpointOut = null
-
-            if (usbDeviceConnection != null) {
-                // Refused when the phone is already unplugged.
-                AppLog.i(if (released) "OK releaseInterface()" else "releaseInterface() refused")
-            }
-            usbDeviceConnection = null
-            usbInterface = null
-            usbDeviceConnected = null
-            internalBufferPos = 0
-            internalBufferAvailable = 0
+        if (connection != null) {
+            val released = iface != null &&
+                try { connection.releaseInterface(iface) } catch (_: Exception) { false }
+            // Refused when the phone is already unplugged.
+            AppLog.i(if (released) "OK releaseInterface()" else "releaseInterface() refused")
+            connection.close()
         }
     }
 
@@ -235,10 +251,16 @@ class UsbAccessoryConnection(private val usbMgr: UsbManager, private val device:
                     continue
                 }
 
-                // 2. Internal buffer empty, read new 16KB chunk from USB
+                // 2. Internal buffer empty: if caller accepts a single read and gave a buffer
+                // at least as large as our 16 KB USB transfer chunk, read directly into buf.
                 val readStartedMs = SystemClock.elapsedRealtime()
+                val directRead = !readFully && totalReturned == 0 && length >= internalBuffer.size
                 val read = try {
-                    connection.bulkTransfer(ep, internalBuffer, internalBuffer.size, timeout)
+                    if (directRead) {
+                        connection.bulkTransfer(ep, buf, internalBuffer.size, timeout)
+                    } else {
+                        connection.bulkTransfer(ep, internalBuffer, internalBuffer.size, timeout)
+                    }
                 } catch (e: Exception) {
                     AppLog.e("USB Read Error: ${e.message}")
                     -1
@@ -283,6 +305,9 @@ class UsbAccessoryConnection(private val usbMgr: UsbManager, private val device:
 
                 if (read == 0) {
                     return totalReturned
+                }
+                if (directRead) {
+                    return read
                 }
 
                 internalBufferPos = 0

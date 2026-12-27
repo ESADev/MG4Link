@@ -57,34 +57,41 @@ object AppLog {
                 }
             }
 
+            private class LogEvent(val timestampMs: Long, val priority: Int, val tag: String, val msg: String)
+
             override fun println(priority: Int, tag: String, msg: String) {
                 if (closed) return
-                val level = when (priority) {
+                // Capture only the epoch timestamp on the calling thread; formatting and regex
+                // masking run on the single background writer thread so hot audio/video/poll
+                // threads never pay SimpleDateFormat or regex costs.
+                val event = LogEvent(System.currentTimeMillis(), priority, tag, msg)
+                while (!queue.offer(event)) {
+                    if (queue.poll() == null) return
+                    dropped.incrementAndGet()
+                }
+            }
+
+            private fun formatEvent(event: LogEvent): String {
+                val level = when (event.priority) {
                     Log.VERBOSE -> "V"
                     Log.DEBUG -> "D"
                     Log.INFO -> "I"
                     Log.WARN -> "W"
                     Log.ERROR -> "E"
                     Log.ASSERT -> "A"
-                    else -> priority.toString()
+                    else -> event.priority.toString()
                 }
-                // Timestamp here, not on the writer thread: the queue can lag, and a log whose
-                // timestamps are when a line was *written* rather than when it happened is useless
-                // for the millisecond-level causality these captures get read for.
-                val line = synchronized(dateFormat) { dateFormat.format(java.util.Date()) } +
-                        " [$tag:$level] $msg"
-                while (!queue.offer(line)) {
-                    if (queue.poll() == null) return
-                    dropped.incrementAndGet()
-                }
+                val ts = dateFormat.format(java.util.Date(event.timestampMs))
+                val masked = maskPrivate(event.msg)
+                return "$ts [${event.tag}:$level] $masked"
             }
 
             private fun drainLoop() {
                 try {
                     while (true) {
                         val item = queue.take()
-                        if (item !is String) break
-                        val line: String = item
+                        if (item !is LogEvent) break
+                        val line = formatEvent(item)
                         try {
                             writer.write(line)
                             writer.newLine()
@@ -123,7 +130,7 @@ object AppLog {
                 writer = open(next)
                 file = next
                 bytesInFile = 0
-                val banner = synchronized(dateFormat) { dateFormat.format(java.util.Date()) } +
+                val banner = dateFormat.format(java.util.Date()) +
                     " [$TAG:I] ${versionBanner()} (log rolled over)"
                 writer.write(banner)
                 writer.newLine()
@@ -165,11 +172,13 @@ object AppLog {
     @Volatile private var lastAppLogFile: IoFile? = null
     @Volatile private var currentLogSource: Settings.LogSource = Settings.LogSource.LOGCAT
 
+    @Synchronized
     fun init(settings: Settings?, context: Context? = null) {
         hidePairedPhones()
         // Nothing is written to storage if the driver switched logs off.
-        DiagnosticJournal.enabled = settings?.exporterCaptureEnabled == true
-        if (DiagnosticJournal.enabled) context?.let { DiagnosticJournal.init(it.applicationContext) }
+        val diagOn = settings?.exporterCaptureEnabled == true
+        DiagnosticJournal.setEnabled(diagOn)
+        if (diagOn) context?.let { DiagnosticJournal.init(it.applicationContext) }
         // Cache the level rather than resolving it per call: every call site below, and every
         // LOG_VERBOSE/LOG_DEBUG guard, used to reach SharedPreferences.getInt() through
         // Settings.exporterLogLevel — a lock plus a map lookup for lines that are mostly discarded.
@@ -206,10 +215,11 @@ object AppLog {
 
         val logFile = LogFilesHelper.createTimestampedLogFile(logDir)
         try {
-            appLogFileLogger = Logger.File(logFile)
-            LOGGER = appLogFileLogger!!
+            val fileLogger = Logger.File(logFile)
+            appLogFileLogger = fileLogger
+            LOGGER = fileLogger
             lastAppLogFile = logFile
-            appLogFileLogger?.println(Log.INFO, TAG, versionBanner())
+            fileLogger.println(Log.INFO, TAG, versionBanner())
         } catch (e: IOException) {
             appLogFileLogger = null
             LOGGER = Logger.Android()
@@ -287,8 +297,11 @@ object AppLog {
     }
 
     private fun log(priority: Int, msg: String) {
-        DiagnosticJournal.record(priority, maskPrivate(msg))
-        LOGGER.println(priority, TAG, if (LOGGER is Logger.Android) msg else maskPrivate(msg))
+        if (DiagnosticJournal.enabled) DiagnosticJournal.record(priority, msg)
+        val logger = LOGGER
+        // Logger.File performs maskPrivate() on its background writer thread; Logger.Android
+        // writes only to local logcat, so callers pay zero regex cost when logging is off.
+        logger.println(priority, TAG, msg)
     }
 
     private val macAddress = Regex("(?i)\\b((?:[0-9a-f]{2}:){2}[0-9a-f]{2}):(?:[0-9a-f]{2}:){2}[0-9a-f]{2}\\b")
@@ -326,11 +339,12 @@ object AppLog {
     private fun isLoggable(priority: Int): Boolean = priority >= LOG_LEVEL
 
     private fun loge(message: String, tr: Throwable?) {
-        // Files keep the exception's name and message (they are posted on GitHub, so masked); the
+        // Files keep the exception's name and message (masked on the writer thread); the
         // stack goes to logcat only. Without them the file showed an empty line under the error.
-        val trace = if (LOGGER is Logger.Android) Log.getStackTraceString(tr) else maskPrivate(describe(tr))
-        DiagnosticJournal.record(Log.ERROR, maskPrivate(message))
-        LOGGER.println(Log.ERROR, TAG, (if (LOGGER is Logger.Android) message else maskPrivate(message)) + '\n' + trace)
+        val logger = LOGGER
+        val trace = if (logger is Logger.Android) Log.getStackTraceString(tr) else describe(tr)
+        if (DiagnosticJournal.enabled) DiagnosticJournal.record(Log.ERROR, message)
+        logger.println(Log.ERROR, TAG, message + '\n' + trace)
     }
 
     internal fun describe(tr: Throwable?): String {

@@ -48,8 +48,8 @@ class NavFragmentsTest {
         val m = AapNavigation.whole(0x8008, byteArrayOf(0x0a, 0x02, 0x08, 0x05))
         assertEquals(Channel.ID_NAV, m.channel)
         assertEquals(0x8008, m.type)
-        val parsed = m.parse(com.google.protobuf.Empty.newBuilder()).buildPartial()
-        assertTrue(parsed.unknownFields.hasField(1))
+        val parsed = WireFields.parseFrom(m.data.copyOfRange(m.dataOffset, m.size))
+        assertTrue(parsed.hasField(1))
         assertEquals("size 4: 0a020805", AapNavigation.hexPreview(m))
         // A short message whose size counts the two type bytes: no byte past the payload.
         val short = AapMessage(Channel.ID_NAV, 0x0B.toByte(), 0x8008, 2, 3, byteArrayOf(0x80.toByte(), 8, 0x2a))

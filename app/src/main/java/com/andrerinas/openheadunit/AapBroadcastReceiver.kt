@@ -19,6 +19,9 @@ import android.os.Build
 class AapBroadcastReceiver : BroadcastReceiver() {
 
     companion object {
+        private const val LOCATION_SAVE_MIN_DISTANCE_M = 5_000f
+        private const val LOCATION_SAVE_MIN_INTERVAL_MS = 15 * 60_000L
+
         val filter: IntentFilter by lazy {
             val filter = IntentFilter()
             filter.addAction(LocationUpdateIntent.action)
@@ -29,6 +32,7 @@ class AapBroadcastReceiver : BroadcastReceiver() {
     }
 
     private var fixes = 0
+    private var lastLocationSaveMs = 0L
 
     /**
      * One line every 5 fixes: what the phone gets, without the coordinates (#75). Not the heading
@@ -61,11 +65,16 @@ class AapBroadcastReceiver : BroadcastReceiver() {
             logSentFix(location)
 
             if (location.latitude != 0.0 && location.longitude != 0.0) {
-                // Only on change: a parked head unit delivers the same coordinates every few
-                // seconds, and each write rewrites the whole preferences file. Same position in,
-                // nothing to store.
+                // Persist only when first fix, moved > 5 km, or >= 15 min elapsed: sunrise/sunset
+                // only needs rough coordinates, avoiding constant SharedPreferences eMMC rewrites.
+                val nowMs = android.os.SystemClock.elapsedRealtime()
                 val stored = component.settings.lastKnownLocation
-                if (stored.latitude != location.latitude || stored.longitude != location.longitude) {
+                val noStored = !component.settings.hasSunriseLocation
+                if (noStored ||
+                    stored.distanceTo(location) >= LOCATION_SAVE_MIN_DISTANCE_M ||
+                    nowMs - lastLocationSaveMs >= LOCATION_SAVE_MIN_INTERVAL_MS
+                ) {
+                    lastLocationSaveMs = nowMs
                     component.settings.lastKnownLocation = location
                 }
             }
