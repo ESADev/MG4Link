@@ -1,3 +1,10 @@
+# MG4Link 2.3.2-beta5
+
+- **Launcher map widget without reconnects:** uses Android Auto's auxiliary display (`DISPLAY_TYPE_AUXILIARY`) with live `0x8009` resizing so changing widget size or layout updates immediately without disconnecting, and Google Maps shows its speed limit, speedometer, and ETA/battery bar inside the tile.
+- **Cleaner settings:** splits the *Google Maps* settings tab into separate **Google Maps** (EV battery, charging stops, preheat, Maps learning) and **Navigation** (extra map, cluster guidance, other-apps learning) tabs.
+- **Green screen & dialog touch fixes:** suppresses pre-keyframe frames and keeps an opaque black loading screen on Android Auto resume (eliminating the solid green flash), fixes the 40 px vertical touch offset on immersive settings dialogs, and shows all 8 map DPI choices in 2 columns without scrolling.
+- **Car Wi-Fi & SWI131 fixes:** only restores the car's Wi-Fi client on disconnect if MG4Link switched it off (#119), and marks SWI131's cluster video link off like SWI69.
+
 # MG4Link 2.3.2-beta4
 
 - **Smoother video & lower decode delay:** enables MediaTek's low-latency hardware decoding mode (`DecNoReorderMode`) on compatible H.264 streams (cutting decode latency from ~45 ms to ~5 ms), fixes periodic video stutter on the MG4 screen, pauses hidden extra-map decoding when unused, and stops mirroring Android Auto onto the unused second display on SWI69 when the cluster map is off.
