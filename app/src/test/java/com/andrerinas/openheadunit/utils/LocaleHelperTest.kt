@@ -30,9 +30,9 @@ class LocaleHelperTest {
     }
 
     @Test fun legacyChoiceMigratesOnceAndSystemChangesStayAuthoritative() {
-        prefs.edit().putString("app-language", "ru").commit()
-        assertEquals("ru", Settings(context).appLanguage)
-        assertEquals("ru", manager.applicationLocales[0].language)
+        prefs.edit().putString("app-language", "fr").commit()
+        assertEquals("fr", Settings(context).appLanguage)
+        assertEquals("fr", manager.applicationLocales[0].language)
         assertFalse(prefs.contains("app-language"))
         manager.applicationLocales = LocaleList(Locale("es"))
         assertEquals("es", Settings(context).appLanguage)
@@ -41,14 +41,14 @@ class LocaleHelperTest {
     }
 
     @Test fun migrationDoesNotOverwriteAnAndroidSettingsChoice() {
-        prefs.edit().putString("app-language", "ar").commit()
-        manager.applicationLocales = LocaleList(Locale.SIMPLIFIED_CHINESE)
-        assertEquals("zh-CN", Settings(context).appLanguage)
+        prefs.edit().putString("app-language", "de").commit()
+        manager.applicationLocales = LocaleList(Locale.FRANCE)
+        assertEquals("fr-FR", Settings(context).appLanguage)
     }
 
     @Test fun pickerUpdatesPlatformAndCanRestoreSystemDefault() {
-        Settings(context).appLanguage = "ar"
-        assertEquals("ar", manager.applicationLocales[0].language)
+        Settings(context).appLanguage = "it"
+        assertEquals("it", manager.applicationLocales[0].language)
         Settings(context).appLanguage = ""
         assertTrue(manager.applicationLocales.isEmpty)
     }
@@ -59,7 +59,7 @@ class LocaleHelperTest {
         val processDefault = Locale.getDefault()
         val settings = Settings(context)
         // A language stored by an older version no longer overrides the car's.
-        settings.appLanguage = "ar"
+        settings.appLanguage = "de"
         val system = LocaleHelper.wrapContext(context)
         assertEquals("en", system.resources.configuration.locales[0].language)
         assertEquals(View.LAYOUT_DIRECTION_LTR, system.resources.configuration.layoutDirection)

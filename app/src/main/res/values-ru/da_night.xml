@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="dset_night_sun">Солнце</string>
-    <string name="dset_night_summary_modes">Тёмные цвета в Android Auto. Как в автомобиле: тёмные при включённых фарах и ночью. Солнце: тёмные от заката до рассвета. День и Ночь: всегда светлые или всегда тёмные.</string>
-</resources>

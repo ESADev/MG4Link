@@ -139,7 +139,7 @@ def import_sheet(locale, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=["export", "import"])
-    parser.add_argument("locale", help="resource folder suffix, such as cs or zh-rCN")
+    parser.add_argument("locale", help="resource folder suffix, such as cs or de")
     parser.add_argument("sheet", type=Path)
     args = parser.parse_args()
     if args.action == "export":

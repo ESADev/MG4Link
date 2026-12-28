@@ -198,6 +198,11 @@ android {
         }
     }
 
+    // Keep only MG4Dash's supported languages from AndroidX/Material library resources too.
+    androidResources {
+        localeFilters += listOf("en", "cs", "de", "es", "fr", "it", "nl", "tr", "el")
+    }
+
     packaging {
         resources {
             excludes += "META-INF/DEPENDENCIES"

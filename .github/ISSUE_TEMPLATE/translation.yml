@@ -6,7 +6,7 @@ body:
     id: language
     attributes:
       label: Language
-      description: For example French, Czech, Brazilian Portuguese
+      description: For example French, Czech, German
     validations:
       required: true
   - type: textarea

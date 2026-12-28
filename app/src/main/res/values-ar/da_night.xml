@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <string name="dset_night_sun">الشمس</string>
-    <string name="dset_night_summary_modes">ألوان داكنة في Android Auto. مثل السيارة: داكن عند تشغيل المصابيح وفي الليل. الشمس: داكن من الغروب إلى الشروق. نهاري وليلي: فاتح دائمًا أو داكن دائمًا.</string>
-</resources>

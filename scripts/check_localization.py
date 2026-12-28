@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RES = ROOT / 'app/src/main/res'
-LOCALES = ('ar', 'es', 'ru', 'zh-rCN')
+LOCALES = ('es', 'fr')
 
 
 def resources(path):
