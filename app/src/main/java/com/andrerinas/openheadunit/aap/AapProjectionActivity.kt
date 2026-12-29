@@ -1544,6 +1544,11 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         if (HeadUnitScreenConfig.updateSurfaceDimensions(width, height)) {
             AppLog.i("[UI_DEBUG_FIX] Surface mismatch! Expected: ${prevUsableW}x${prevUsableH}, Actual: ${width}x${height}")
 
+            // The scale set above still came from the size before
+            if (currentVideoWidth > 0 && currentVideoHeight > 0) runOnUiThread {
+                ProjectionViewScaler.updateScale(projectionView as View, currentVideoWidth, currentVideoHeight)
+            }
+
             // Cache the real surface size for next session
             settings.cachedSurfaceWidth = width
             settings.cachedSurfaceHeight = height

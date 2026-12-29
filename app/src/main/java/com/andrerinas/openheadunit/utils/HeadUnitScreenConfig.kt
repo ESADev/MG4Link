@@ -18,9 +18,9 @@ object HeadUnitScreenConfig {
     private var densityDpi: Int = 240
     private var scaleFactor: Float = 1.0f
     private var isSmallScreen: Boolean = true
-    private var isPortraitScaled: Boolean = false
     private var isInitialized: Boolean = false
     private var lastSettingsHash: Int = 0
+    private var lastChoicesHash: Int = 0
     
     // Flag to determine if the projection should stretch and ignore aspect ratio
     private var stretchToFill: Boolean = false 
@@ -128,13 +128,16 @@ object HeadUnitScreenConfig {
         }
 
         // If settings changed (e.g. orientation swap), unlock resolution before recalculating
-        if (isInitialized && lastSettingsHash != 0 && lastSettingsHash != currentHash) {
+        // Not for a new size alone: the running stream keeps its resolution when its view is resized
+        val choices = choicesHash(settings)
+        if (isInitialized && lastSettingsHash != 0 && lastChoicesHash != choices) {
             AppLog.i("[UI_DEBUG] HeadUnitScreenConfig: Settings changed ($lastSettingsHash -> $currentHash). Unlocking resolution.")
             unlockResolution()
         }
 
         isInitialized = true
         lastSettingsHash = currentHash
+        lastChoicesHash = choices
         currentSettings = settings
 
         // Full immersive (both bars hidden) or partial (top-only / left-only): the window is
@@ -231,6 +234,7 @@ object HeadUnitScreenConfig {
         if (!canResizeHeightInPlace(from, to)) return false
         currentSettings = settings
         lastSettingsHash = computeSettingsHash(settings)
+        lastChoicesHash = choicesHash(settings)
         systemInsetTop = OemDisplayChrome.topBarReservePx(to == Settings.FullscreenMode.NAV_ONLY)
         recalculate()
         settings.cachedSurfaceWidth = screenWidthPx
@@ -388,8 +392,6 @@ object HeadUnitScreenConfig {
         val w = getNegotiatedWidth()
         val h = getNegotiatedHeight()
         scaleFactor = videoScale(w, h)
-        isPortraitScaled = (!isSmallScreen || w < screenWidthPx) &&
-            screenWidthPx.toFloat() / screenHeightPx < w.toFloat() / h
     }
 
     private fun videoScale(w: Int, h: Int): Float {
@@ -407,10 +409,6 @@ object HeadUnitScreenConfig {
 
     fun getAdjustedWidth(): Int {
         return (getNegotiatedWidth() * scaleFactor).roundToInt()
-    }
-
-    private fun getAspectRatio(): Float {
-        return getNegotiatedWidth().toFloat() / getNegotiatedHeight().toFloat()
     }
 
     private fun heightOf(resolution: VideoResolution): Int =
@@ -467,41 +465,25 @@ object HeadUnitScreenConfig {
         return if (denominator == 0.0f) 1.0f else numerator / denominator
     }
 
-    fun getScaleX(): Float {
-        if (forcedScale) {
-            return 1.0f
-        }
+    /** How much larger than the view the whole video is drawn, so that the part without margins fills it. */
+    fun getScaleX(): Float =
+        if (forcedScale) 1.0f else viewScale(getNegotiatedWidth(), scaleFactor, screenWidthPx)
 
-        if (getNegotiatedWidth() > screenWidthPx) {
-            return divideOrOne(getNegotiatedWidth().toFloat(), screenWidthPx.toFloat())
-        }
-        if (isPortraitScaled) {
-            return divideOrOne(getAspectRatio(), (screenWidthPx.toFloat() / screenHeightPx.toFloat()))
-        }
-        return 1.0f
-    }
+    fun getScaleY(): Float = when {
+        forcedScale -> 1.0f
         // Stretch option PR #259
-    fun getScaleY(): Float {
-        if (forcedScale) {
-            return 1.0f
-        }
-
-        if (getNegotiatedHeight() > screenHeightPx) {
-            return if (stretchToFill) {
-                // Before PR #233 Fix scaler Y
-                divideOrOne(getNegotiatedHeight().toFloat(), screenHeightPx.toFloat())
-            } else {
-                // After PR #233 Fix scaler Y
-                divideOrOne((screenWidthPx.toFloat() / screenHeightPx.toFloat()), getAspectRatio())
-            }
-        }
-
-        if (isPortraitScaled) {
-            return 1.0f
-        }
-
-        return divideOrOne((screenWidthPx.toFloat() / screenHeightPx.toFloat()), getAspectRatio())
+        stretchToFill && getNegotiatedHeight() > screenHeightPx ->
+            divideOrOne(getNegotiatedHeight().toFloat(), screenHeightPx.toFloat())
+        else -> viewScale(getNegotiatedHeight(), scaleFactor, screenHeightPx)
     }
+
+    /**
+     * The same scale of the video on both axes, whatever the view's shape: the margins assume it too. The height
+     * once came from the ratio of the view, true only at the video's full width: the picture was squeezed in a
+     * narrower one, as beside a launcher's panel.
+     */
+    internal fun viewScale(videoPx: Int, videoScale: Float, viewPx: Int): Float =
+        if (videoPx <= 0 || viewPx <= 0) 1.0f else videoPx * videoScale / viewPx
 
     fun getDensityDpi(): Int = getDensityDpi(negotiatedResolutionType)
 
@@ -555,7 +537,7 @@ object HeadUnitScreenConfig {
             return false
         }
 
-        if( (diffW > 0 && getNegotiatedWidth() == finalSurfaceW) || (diffH > 0 && getNegotiatedHeight() == finalSurfaceH)) {
+        if (getNegotiatedWidth() == finalSurfaceW && getNegotiatedHeight() == finalSurfaceH) {
             AppLog.i("[UI_DEBUG_FIX] Surface mismatch detected but matches negotiated resolution. Usable: ${screenWidthPx}x${screenHeightPx}, Actual surface: ${finalSurfaceW}x${finalSurfaceH}. Ignoring.")
             return false
         }
@@ -578,6 +560,16 @@ object HeadUnitScreenConfig {
      * Used to invalidate the cached surface dimensions when settings change.
      */
     fun computeSettingsHash(settings: Settings): Int {
+        var hash = choicesHash(settings)
+        // Include physical dimensions in the hash. If the screen rotates or a foldable is unfolded,
+        // the hash will change, triggering a clean recalculation.
+        hash = 31 * hash + realScreenWidthPx
+        hash = 31 * hash + realScreenHeightPx
+        return hash
+    }
+
+    /** The settings alone, without the size of the screen. */
+    private fun choicesHash(settings: Settings): Int {
         var hash = 17
         hash = 31 * hash + settings.resolutionId
         hash = 31 * hash + if (com.andrerinas.openheadunit.aap.UsbVideoFallback.capActive(settings.usb720pDevices)) 1 else 0
@@ -591,10 +583,6 @@ object HeadUnitScreenConfig {
         hash = 31 * hash + settings.fullscreenMode.value
         hash = 31 * hash + (if (settings.stretchToFill) 1 else 0)
         hash = 31 * hash + (if (settings.forcedScale) 1 else 0)
-        // Include physical dimensions in the hash. If the screen rotates or a foldable is unfolded,
-        // the hash will change, triggering a clean unlock and recalculation.
-        hash = 31 * hash + realScreenWidthPx
-        hash = 31 * hash + realScreenHeightPx
         return hash
     }
 
