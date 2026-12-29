@@ -1047,6 +1047,7 @@ class AapService : Service(), UsbReceiver.Listener {
                             settings.openProjectionOnConnect,
                             AapProjectionActivity.isForeground,
                             com.andrerinas.openheadunit.main.MainActivity.inFront,
+                            dashPanel(),
                         )
                         if (open) {
                             launchAapProjectionActivity()
@@ -1135,6 +1136,7 @@ class AapService : Service(), UsbReceiver.Listener {
             PhoneProfiles.opensScreen(this, settings.openProjectionOnConnect),
             AapProjectionActivity.isForeground,
             com.andrerinas.openheadunit.main.MainActivity.inFront,
+            dashPanel(),
         )
         if (open && !AapProjectionActivity.isForeground) {
             launchAapProjectionActivity()
@@ -1390,6 +1392,8 @@ class AapService : Service(), UsbReceiver.Listener {
             AppLog.w("AapService: pause SAIC radio failed: ${e.message}")
         }
     }
+
+    private fun dashPanel(): Boolean = android.provider.Settings.Global.getInt(contentResolver, "mg4dash.aa_panel", 0) == 1
 
     private fun launchAapProjectionActivity() {
         if (App.isPiPActive) {

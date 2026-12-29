@@ -6,6 +6,7 @@ package com.andrerinas.openheadunit.aap
  * at DiAuto's home screen.
  */
 object ProjectionOpenPolicy {
-    fun shouldOpen(settingOn: Boolean, projectionInFront: Boolean, homeInFront: Boolean): Boolean =
-        settingOn || projectionInFront || homeInFront
+    /** [dashPanel]: MG4Dash's home shows Android Auto in its own panel, so a connection does not take the screen. */
+    fun shouldOpen(settingOn: Boolean, projectionInFront: Boolean, homeInFront: Boolean, dashPanel: Boolean = false): Boolean =
+        (settingOn && !dashPanel) || projectionInFront || homeInFront
 }
