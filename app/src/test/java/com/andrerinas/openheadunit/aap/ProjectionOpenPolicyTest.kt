@@ -21,4 +21,11 @@ class ProjectionOpenPolicyTest {
     @Test
     fun `the driver waiting on DiAuto's home screen sees it open`() =
         assertTrue(ProjectionOpenPolicy.shouldOpen(settingOn = false, projectionInFront = false, homeInFront = true))
+
+    @Test
+    fun `Dash ownership suppresses every automatic takeover path`() {
+        for (on in listOf(false, true)) for (projection in listOf(false, true)) for (home in listOf(false, true)) {
+            assertFalse(ProjectionOpenPolicy.shouldOpen(on, projection, home, dashPanel = true))
+        }
+    }
 }

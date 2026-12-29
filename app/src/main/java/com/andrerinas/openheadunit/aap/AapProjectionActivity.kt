@@ -87,6 +87,9 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
     // Activity-local override for fullscreen mode. If non-null, setFullscreen() will use this
     // instead of persisting to Settings. This keeps toggles local to the Activity lifecycle.
     private var activityFullscreenOverride: Settings.FullscreenMode? = null
+    private val inDashPanel: Boolean
+        get() = intent.getBooleanExtra("app.mg4dash.extra.PROJECTION_PANEL", false) &&
+            windowManager.defaultDisplay.displayId != android.view.Display.DEFAULT_DISPLAY
     private var touchOverlayView: OverlayTouchView? = null
 
     // The decoder is app-wide and clears this only after a frame, so an instance closed before its
@@ -827,6 +830,8 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
                             }
                         }
                         is CommManager.ConnectionState.TransportStarted -> {
+                            lastLiveUiMargins = null
+                            if (inDashPanel) sendLiveUiMarginsIfChanged("MG4Dash panel connected")
                             lastSessionWireless = commManager.isWirelessSession
                             showWifiHintOnReconnect = false
                             watchdogHandler.removeCallbacks(exitRunnable)
@@ -1150,6 +1155,12 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
 
     private fun setFullscreen() {
         val container = findViewById<View>(R.id.container)
+        if (inDashPanel) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            return
+        }
         reportImmersiveToMg4Dash()
 
         // Use activity-local override if present, otherwise use stored settings
@@ -1334,7 +1345,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
      * Read once the window has been laid out; repeats are harmless.
      */
     private fun reportImmersiveToMg4Dash() {
-        if (!mg4DashPresent) return
+        if (!mg4DashPresent || inDashPanel) return
         val root = window?.decorView ?: return
         root.postDelayed({
             // The picture itself, not the content view: in NAV_ONLY the content view still starts
@@ -1377,6 +1388,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
     }
 
     private fun toggleFullscreenFromGesture() {
+        if (inDashPanel) return
         // Full screen hides the car's top strip too, as MG4 Dash does; the
         // other way keeps it and hides only the left bar. Kept for next time.
         val currentEffective = activityFullscreenOverride ?: settings.fullscreenMode
@@ -1541,7 +1553,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         val prevUsableW = HeadUnitScreenConfig.getUsableWidth()
         val prevUsableH = HeadUnitScreenConfig.getUsableHeight()
 
-        if (HeadUnitScreenConfig.updateSurfaceDimensions(width, height)) {
+        if (!inDashPanel && HeadUnitScreenConfig.updateSurfaceDimensions(width, height)) {
             AppLog.i("[UI_DEBUG_FIX] Surface mismatch! Expected: ${prevUsableW}x${prevUsableH}, Actual: ${width}x${height}")
 
             // The scale set above still came from the size before
@@ -1635,7 +1647,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
 
         val view = projectionView as View
         val effectiveFullscreenMode = activityFullscreenOverride ?: cachedFullscreenMode
-        val measuredTouchSurfaceEnabled = effectiveFullscreenMode == Settings.FullscreenMode.IMMERSIVE
+        val measuredTouchSurfaceEnabled = inDashPanel || effectiveFullscreenMode == Settings.FullscreenMode.IMMERSIVE
         val overlay = touchOverlayView
         val viewW = if (measuredTouchSurfaceEnabled) {
             (overlay?.width ?: 0).takeIf { it > 0 }?.toFloat()
@@ -1660,7 +1672,7 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         // Logic check: When forcedScale is active, the visual behavior of 'stretchToFill'
         // is inverted (True = Aspect Ratio Centered, False = Stretched to Screen).
         // We adjust the touch mapping to match this visual reality.
-        val isStretch = if (HeadUnitScreenConfig.forcedScale) {
+        val isStretch = if (inDashPanel) false else if (HeadUnitScreenConfig.forcedScale) {
             !cachedStretchToFill
         } else {
             cachedStretchToFill
@@ -1820,7 +1832,10 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
         (if (::projectionView.isInitialized) projectionView as? SoftwareYuvFrameSink else null)?.let {
             if (videoDecoder.softwareYuvFrameSink === it) videoDecoder.softwareYuvFrameSink = null
         }
-        if (videoDecoder.dimensionsListener === this) videoDecoder.dimensionsListener = null
+        if (videoDecoder.dimensionsListener === this) {
+            videoDecoder.dimensionsListener = null
+            if (inDashPanel) HeadUnitScreenConfig.leavePanel()
+        }
         firstFrameListener?.let { if (videoDecoder.onFirstFrameListener === it) videoDecoder.onFirstFrameListener = null }
         firstFrameListener = null
     }
@@ -1934,6 +1949,16 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
 
         val view = projectionView as View
         container.addView(view)
+        if (inDashPanel) {
+            container.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                val width = r - l
+                val height = b - t
+                if (width == oldR - oldL && height == oldB - oldT) return@addOnLayoutChangeListener
+                HeadUnitScreenConfig.setPanelViewport(width, height)
+                ProjectionViewScaler.updateScale(view, videoDecoder.videoWidth, videoDecoder.videoHeight)
+                sendLiveUiMarginsIfChanged("MG4Dash panel ${width}x${height}")
+            }
+        }
         videoDecoder.softwareYuvFrameSink = projectionView as? SoftwareYuvFrameSink
         if (videoDecoder.softwareYuvFrameSink != null) {
             AppLog.i("Using GLES YUV sink for bundled software HEVC")

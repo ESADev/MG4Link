@@ -49,9 +49,32 @@ object HeadUnitScreenConfig {
     // Raw Screen Dimensions (Full Display)
     private var realScreenWidthPx: Int = 0
     private var realScreenHeightPx: Int = 0
+    var inProjectionPanel: Boolean = false
+        private set
 
 
     fun init(context: Context, displayMetrics: DisplayMetrics, settings: Settings) {
+        val activity = context as? android.app.Activity
+        val panel = activity?.intent?.getBooleanExtra("app.mg4dash.extra.PROJECTION_PANEL", false) == true &&
+            activity.windowManager.defaultDisplay.displayId != android.view.Display.DEFAULT_DISPLAY
+        // Service discovery runs in the application context on the primary display.
+        // If the projection view has already supplied its bounds, keep those bounds.
+        if (activity == null && inProjectionPanel) return
+        val changedPanel = inProjectionPanel != panel
+        inProjectionPanel = panel
+        if (panel) {
+            forcedScale = false
+            stretchToFill = false
+            currentSettings = settings
+            density = displayMetrics.density
+            densityDpi = displayMetrics.densityDpi
+            if (changedPanel || !isInitialized) {
+                val size = android.graphics.Point()
+                checkNotNull(activity).windowManager.defaultDisplay.getRealSize(size)
+                setPanelViewport(size.x, size.y)
+            }
+            return
+        }
         stretchToFill = settings.stretchToFill
         forcedScale = settings.forcedScale && settings.viewMode == Settings.ViewMode.SURFACE
 
@@ -123,7 +146,7 @@ object HeadUnitScreenConfig {
 
         // Only update if dimensions or settings changed
         val currentHash = computeSettingsHash(settings)
-        if (isInitialized && realScreenWidthPx == finalRealW && realScreenHeightPx == finalRealH && lastSettingsHash == currentHash) {
+        if (!changedPanel && isInitialized && realScreenWidthPx == finalRealW && realScreenHeightPx == finalRealH && lastSettingsHash == currentHash) {
             return
         }
 
@@ -249,6 +272,7 @@ object HeadUnitScreenConfig {
     }
 
     fun updateInsets(left: Int, top: Int, right: Int, bottom: Int) {
+        if (inProjectionPanel) return
         if (systemInsetLeft == left && systemInsetTop == top && systemInsetRight == right && systemInsetBottom == bottom) {
             return
         }
@@ -358,7 +382,7 @@ object HeadUnitScreenConfig {
         // 1440p/4K are never raised.
         val preCapResolution = negotiatedResolutionType
         val panelCeiling = autoResolutionForPanel(realScreenWidthPx, realScreenHeightPx, isPortraitDisplay, canNegotiateHevc)
-        if (pixelsOf(negotiatedResolutionType) > pixelsOf(panelCeiling)) {
+        if (!isResolutionLocked && pixelsOf(negotiatedResolutionType) > pixelsOf(panelCeiling)) {
             negotiatedResolutionType = panelCeiling
         }
         // A USB device that sent no picture at a higher size is asked for 720p (#31).
@@ -397,11 +421,14 @@ object HeadUnitScreenConfig {
     private fun videoScale(w: Int, h: Int): Float {
         // A stream narrower than the panel (720p on the MG4's 1920x640) is upscaled by the view, so
         // the margins must assume the same uniform scale or the phone lays out a taller picture.
-        if ((!isSmallScreen || w < screenWidthPx) && screenWidthPx > 0 && screenHeightPx > 0) {
-            return maxOf(screenWidthPx.toFloat() / w, screenHeightPx.toFloat() / h)
+        if ((inProjectionPanel || !isSmallScreen || w < screenWidthPx) && screenWidthPx > 0 && screenHeightPx > 0) {
+            return uniformFillScale(w, h, screenWidthPx, screenHeightPx)
         }
         return 1f
     }
+
+    internal fun uniformFillScale(videoW: Int, videoH: Int, viewW: Int, viewH: Int): Float =
+        maxOf(viewW.toFloat() / videoW, viewH.toFloat() / videoH)
 
     fun getAdjustedHeight(): Int {
         return (getNegotiatedHeight() * scaleFactor).roundToInt()
@@ -506,6 +533,24 @@ object HeadUnitScreenConfig {
 
     fun getUsableWidth(): Int = screenWidthPx
     fun getUsableHeight(): Int = screenHeightPx
+
+    fun setPanelViewport(width: Int, height: Int) {
+        if (!inProjectionPanel || width <= 0 || height <= 0) return
+        systemInsetLeft = 0
+        systemInsetTop = 0
+        systemInsetRight = 0
+        systemInsetBottom = 0
+        realScreenWidthPx = width
+        realScreenHeightPx = height
+        isInitialized = true
+        recalculate()
+    }
+
+    fun leavePanel() {
+        if (!inProjectionPanel) return
+        inProjectionPanel = false
+        isInitialized = false
+    }
 
     /**
      * Called when the actual rendering surface dimensions become known (from onSurfaceChanged).

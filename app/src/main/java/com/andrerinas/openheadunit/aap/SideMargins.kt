@@ -53,6 +53,7 @@ object SideMargins {
 
     /** Effective (left, right) reservation in screen pixels, widest request per side, capped. */
     fun effective(screenWidthPx: Int): Pair<Int, Int> {
+        if (HeadUnitScreenConfig.inProjectionPanel) return 0 to 0
         val cap = if (screenWidthPx > 0) screenWidthPx / MAX_FRACTION else 0
         return maxLeftRaw.coerceIn(0, cap) to maxRightRaw.coerceIn(0, cap)
     }

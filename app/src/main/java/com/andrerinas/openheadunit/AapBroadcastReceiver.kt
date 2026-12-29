@@ -7,6 +7,7 @@ import android.content.Intent.FLAG_ACTIVITY_NEW_TASK
 import android.content.IntentFilter
 import android.view.KeyEvent
 import com.andrerinas.openheadunit.aap.AapProjectionActivity
+import com.andrerinas.openheadunit.aap.ProjectionOpenPolicy
 import com.andrerinas.openheadunit.aap.protocol.messages.LocationUpdateEvent
 import com.andrerinas.openheadunit.connection.CommManager
 import com.andrerinas.openheadunit.contract.KeyIntent
@@ -91,7 +92,8 @@ class AapBroadcastReceiver : BroadcastReceiver() {
                 )
             }
         } else if (intent.action == ProjectionActivityRequest.action){
-            if (component.commManager.connectionState.value is CommManager.ConnectionState.TransportStarted) {
+            if (!ProjectionOpenPolicy.dashOwnsPanel(context) &&
+                component.commManager.connectionState.value is CommManager.ConnectionState.TransportStarted) {
                 val aapIntent = AapProjectionActivity.intent(context)
                 aapIntent.putExtra(AapProjectionActivity.EXTRA_FOCUS, true)
                 context.startActivity(aapIntent)

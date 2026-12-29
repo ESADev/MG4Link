@@ -1393,7 +1393,7 @@ class AapService : Service(), UsbReceiver.Listener {
         }
     }
 
-    private fun dashPanel(): Boolean = android.provider.Settings.Global.getInt(contentResolver, "mg4dash.aa_panel", 0) == 1
+    private fun dashPanel(): Boolean = ProjectionOpenPolicy.dashOwnsPanel(this)
 
     private fun launchAapProjectionActivity() {
         if (App.isPiPActive) {
@@ -3528,6 +3528,7 @@ class AapService : Service(), UsbReceiver.Listener {
      * background activity start restrictions.
      */
     private fun launchMainActivityIfNeeded(source: String) {
+        if (dashPanel()) return
         val settings = App.provide(this).settings
         if (!settings.autoStartOnUsb) return
 

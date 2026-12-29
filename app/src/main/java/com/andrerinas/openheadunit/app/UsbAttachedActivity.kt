@@ -125,7 +125,8 @@ class UsbAttachedActivity : Activity() {
         // Use device-protected storage for the auto-start check so it works
         // during locked boot (before credential storage is available)
         val autoStartOnUsb = Settings.isAutoStartOnUsbEnabled(this)
-        if (autoStartOnUsb && !App.provide(this).commManager.isConnected) {
+        if (autoStartOnUsb && !App.provide(this).commManager.isConnected &&
+            !com.andrerinas.openheadunit.aap.ProjectionOpenPolicy.dashOwnsPanel(this)) {
             AppLog.i("USB auto-start: launching app for ${deviceCompat.uniqueName}")
             try {
                 startActivity(Intent(this, MainActivity::class.java).apply {

@@ -89,7 +89,7 @@ internal class AapControlMedia(
                 AppLog.w("Video configuration index ${request.configurationIndex} was not advertised")
             } else {
                 AppLog.i("Video configuration selected: $selected (index ${request.configurationIndex})")
-                if (resolutions.size > 1) HeadUnitScreenConfig.selectVideoResolution(selected, resolutions.first())
+                HeadUnitScreenConfig.selectVideoResolution(selected, resolutions.first())
             }
             com.andrerinas.openheadunit.App.instance?.let { SideMargins.onVideoStarted(it) }
         }
@@ -130,6 +130,7 @@ internal class AapControlMedia(
                     } ?: aapTransport.settings.openProjectionOnConnect,
                     AapProjectionActivity.isForeground,
                     com.andrerinas.openheadunit.main.MainActivity.inFront,
+                    com.andrerinas.openheadunit.App.instance?.let(ProjectionOpenPolicy::dashOwnsPanel) == true,
                 )) {
                 aapTransport.gainVideoFocus()
             }
