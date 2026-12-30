@@ -525,6 +525,14 @@ object HeadUnitScreenConfig {
 
     fun getDensityDpi(): Int = getDensityDpi(negotiatedResolutionType)
 
+    /** Give Maps enough logical width for its interactive layout at Dash's 952 px minimum.
+     * Density is negotiated once per session, so controls keep their scale as Dash resizes. */
+    internal fun dashPanelDensity(resolution: VideoResolution, preferredDpi: Int): Int {
+        val longEdge = maxOf(widthOf(resolution), heightOf(resolution))
+        val maxDpi = (176f * longEdge / 1920).roundToInt()
+        return minOf(preferredDpi, maxDpi)
+    }
+
     internal fun getDensityDpi(resolution: VideoResolution): Int {
         if (this::currentSettings.isInitialized && currentSettings.dpiPixelDensity != 0) {
             return currentSettings.dpiPixelDensity
