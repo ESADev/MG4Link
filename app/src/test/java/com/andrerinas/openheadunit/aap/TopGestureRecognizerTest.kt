@@ -36,6 +36,23 @@ class TopGestureRecognizerTest {
 
     private fun touch(env: Env, windowTop: Float = 0f) = Touch(windowTop).also { it.env = env }
 
+    @Test
+    fun `embedded panel allows the shortcut pull and leaves side swipes to Android Auto`() {
+        val panel = withDash.copy(projectionGestures = false)
+        val side = touch(panel)
+        side.send(Action.DOWN, 1, 10f, 360f)
+        side.send(Action.MOVE, 1, 150f, 360f)
+        side.send(Action.UP, 1, 150f, 360f)
+        assertTrue(side.kinds.isEmpty())
+        assertFalse(side.consumedAny)
+
+        val top = touch(panel)
+        top.send(Action.DOWN, 1, 500f, 5f)
+        top.send(Action.MOVE, 1, 500f, 80f)
+        top.send(Action.UP, 1, 500f, 80f)
+        assertEquals(listOf(Kind.MENU_PULL_BEGIN, Kind.MENU_PULL_END), top.kinds)
+    }
+
     // --- two fingers from the top: back to the launcher ---------------------------------------
 
     @Test

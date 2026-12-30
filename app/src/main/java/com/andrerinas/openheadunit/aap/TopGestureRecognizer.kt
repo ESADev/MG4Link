@@ -45,7 +45,13 @@ internal class TopGestureRecognizer {
      * @param topGestures the top of the screen is MG4Link's: false when the car's pull-down over
      *   Android Auto is switched on, which leaves the top of the screen to the car.
      */
-    data class Env(val usableWidth: Int, val density: Float, val mg4DashStrip: Boolean, val topGestures: Boolean)
+    data class Env(
+        val usableWidth: Int,
+        val density: Float,
+        val mg4DashStrip: Boolean,
+        val topGestures: Boolean,
+        val projectionGestures: Boolean = true,
+    )
 
     class Result(val consumed: Boolean, val events: List<Event>)
 
@@ -70,6 +76,8 @@ internal class TopGestureRecognizer {
     fun onTouch(s: Sample, env: Env): Result {
         val events = ArrayList<Event>(1)
         if (menu(s, env, events)) return Result(true, events)
+        // The embedded launcher owns leaving and resizing the projection.
+        if (!env.projectionGestures) return Result(false, events)
         if (sideHome(s, env)) return Result(true, listOf(Event(Kind.SIDE_HOME)))
         val consumed = gestures(s, env, events)
         return Result(consumed, events)
