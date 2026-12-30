@@ -1,3 +1,24 @@
+# MG4Link 2.3.2
+
+Stable release gathering 2.3.2-beta1 to beta5.
+
+### New
+- **Connect via phone's hotspot (new wireless mode, no dongle):** MG4Link can now connect to Android Auto's built-in head unit server (`:5277`) over your phone's own Wi-Fi hotspot. This unlocks dongle-free wireless Android Auto on firmwares that block the car's hotspot (`SWI68 R46`, `SWI69 R21`, `SWI131 R05`, `SWI132 R29`, `SWI165 R11`, and `SWI133 R32+`), and shares your phone's internet connection with the car. Includes automatic coexistence with the car's hotspot, remembered hotspot priority, 5 GHz guidance, and automatic lighter AAC audio on 2.4 GHz hotspots (#115).
+- **Optional 60 fps video:** added a *Video frame rate* setting in advanced display settings to switch between 30 fps and 60 fps (best over USB or 5 GHz Wi-Fi).
+- **Launcher map widget without reconnects:** uses Android Auto's auxiliary display (`DISPLAY_TYPE_AUXILIARY`) with live `0x8009` resizing so resizing or changing layout updates immediately without disconnecting, and Google Maps shows its speed limit, speedometer, and ETA/battery bar inside the tile.
+- **SWI68 R59, SWI173 & SWI86:** `SWI68 R59` is now confirmed working for native wireless Android Auto (#118). `SWI173` and `SWI86` firmwares are now recognised with the same features as `SWI69` while keeping the map on the instrument cluster.
+
+### Improvements
+- **Smoother video & lower decode delay:** enables MediaTek's low-latency hardware decoding mode (`DecNoReorderMode`) on compatible H.264 streams, fixes periodic video stutter, pauses hidden extra-map decoding when unused, and stops mirroring onto unused displays.
+- **Ultra-low-latency audio:** uses low-latency audio output (`FastMixer`), uncompressed PCM music over USB, synchronous AAC decoding on wireless links, and a **Min** (0 ms) music buffer preset.
+- **Cleaner settings & languages:** splits the *Google Maps* tab into separate **Google Maps** and **Navigation** tabs, and aligns supported languages with MG4Dash (`en`, `fr`, `es`, `de`, `it`, `nl`, `tr`, `cs`).
+- **Lower CPU/RAM usage & faster response:** broad optimizations across USB/Wi-Fi transport, audio, video, vehicle sensors, and cluster overlays.
+
+### Fixes
+- **Green screen & dialog touch offset:** eliminates the solid green flash on Android Auto resume, fixes the 40 px vertical touch offset on immersive settings dialogs, and shows all 8 map DPI choices in 2 columns.
+- **Car Wi-Fi & SWI131:** only restores the car's Wi-Fi client on disconnect if MG4Link switched it off (#119), and marks `SWI131`'s cluster video link off like `SWI69`.
+- **USB calls & guidance:** Android Auto no longer disconnects when the phone briefly pauses answering at the start of a call over USB, and apps following MG4Link's guidance no longer lose it while stopped.
+
 # MG4Link 2.3.2-beta5
 
 - **Launcher map widget without reconnects:** uses Android Auto's auxiliary display (`DISPLAY_TYPE_AUXILIARY`) with live `0x8009` resizing so changing widget size or layout updates immediately without disconnecting, and Google Maps shows its speed limit, speedometer, and ETA/battery bar inside the tile.

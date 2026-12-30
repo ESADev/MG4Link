@@ -4,7 +4,7 @@
 Android Auto, connects by itself when you get in, and gives Google Maps your MG4's battery so Maps
 can plan your charging stops.
 
-> Latest stable version: **2.3.1** ([releases](https://github.com/Skittle6938/MG4Link/releases)).
+> Latest stable version: **2.3.2** ([releases](https://github.com/Skittle6938/MG4Link/releases)).
 > New features come out first as betas: turn on *Settings → About → Receive betas* to get them.
 > This page describes the latest beta.
 
@@ -19,10 +19,10 @@ MG4Link supports **two wireless Android Auto methods without any dongle**:
 
 | Firmware | Car's hotspot | Phone's hotspot (no dongle) | Notes / Alternatives |
 | --- | :---: | :---: | --- |
-| **SWI68** [R63](https://github.com/Skittle6938/MG4Link/issues/76#issuecomment-7229247881), [R67](https://github.com/Skittle6938/MG4Link/issues/6#issuecomment-6629174304), [R71](https://github.com/Skittle6938/MG4Link/issues/35) | ✅ | ✅ | Confirmed working (both routes can stay active; first to connect wins) |
+| **SWI68** [R59](https://github.com/Skittle6938/MG4Link/issues/118), [R63](https://github.com/Skittle6938/MG4Link/issues/76#issuecomment-7229247881), [R67](https://github.com/Skittle6938/MG4Link/issues/6#issuecomment-6629174304), [R71](https://github.com/Skittle6938/MG4Link/issues/35) | ✅ | ✅ | Confirmed working (both routes can stay active; first to connect wins) |
 | **SWI69** R45 | ✅ | ✅ | Confirmed working (both routes can stay active; first to connect wins) |
 | **SWI132** [R43](https://github.com/Skittle6938/MG4Link/issues/30#issuecomment-7047467554) | ✅ | ✅ | Confirmed working (both routes can stay active; first to connect wins) |
-| **SWI68 R46**, **SWI69 R21**, **SWI132 R29** | ❌ *(Bluetooth limit)* | ✅ *(on by default)* | Update available: **SWI68 R63+**, **SWI69 R45+**, **SWI132 R43+**. USB cable or dongle also works. |
+| **SWI68 R46**, **SWI69 R21**, **SWI132 R29** | ❌ *(Bluetooth limit)* | ✅ *(on by default)* | Update available: **SWI68 R59+**, **SWI69 R45+**, **SWI132 R43+**. USB cable or dongle also works. |
 | **SWI131 R05**, **SWI165 R11** | ❌ *(Bluetooth limit)* | ✅ *(on by default)* | No known firmware update. USB cable or dongle also works. |
 | **SWI133** *(R32+, e.g. R43)* | ❌ *(hotspot blocked)* | ✅ | Enable *Connect via phone's hotspot*, or use a USB cable or dongle. |
 

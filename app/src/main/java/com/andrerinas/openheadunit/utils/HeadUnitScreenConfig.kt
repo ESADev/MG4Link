@@ -18,9 +18,9 @@ object HeadUnitScreenConfig {
     private var densityDpi: Int = 240
     private var scaleFactor: Float = 1.0f
     private var isSmallScreen: Boolean = true
-    private var isPortraitScaled: Boolean = false
     private var isInitialized: Boolean = false
     private var lastSettingsHash: Int = 0
+    private var lastChoicesHash: Int = 0
     
     // Flag to determine if the projection should stretch and ignore aspect ratio
     private var stretchToFill: Boolean = false 
@@ -49,9 +49,37 @@ object HeadUnitScreenConfig {
     // Raw Screen Dimensions (Full Display)
     private var realScreenWidthPx: Int = 0
     private var realScreenHeightPx: Int = 0
+    private var panelFullWidth = 0
+    private var panelFullHeight = 0
+    var inProjectionPanel: Boolean = false
+        private set
 
 
     fun init(context: Context, displayMetrics: DisplayMetrics, settings: Settings) {
+        val activity = context as? android.app.Activity
+        val panel = activity?.intent?.getBooleanExtra("app.mg4dash.extra.PROJECTION_PANEL", false) == true &&
+            activity.windowManager.defaultDisplay.displayId != android.view.Display.DEFAULT_DISPLAY
+        // Service discovery runs in the application context on the primary display.
+        // If the projection view has already supplied its bounds, keep those bounds.
+        if (activity == null && inProjectionPanel) return
+        val changedPanel = inProjectionPanel != panel
+        inProjectionPanel = panel
+        if (panel) {
+            forcedScale = false
+            stretchToFill = false
+            currentSettings = settings
+            density = displayMetrics.density
+            densityDpi = displayMetrics.densityDpi
+            if (changedPanel || !isInitialized) {
+                val size = android.graphics.Point()
+                val panelActivity = checkNotNull(activity)
+                panelActivity.windowManager.defaultDisplay.getRealSize(size)
+                panelFullWidth = panelActivity.intent.getIntExtra("app.mg4dash.extra.PROJECTION_PANEL_FULL_WIDTH", 0)
+                panelFullHeight = panelActivity.intent.getIntExtra("app.mg4dash.extra.PROJECTION_PANEL_FULL_HEIGHT", 0)
+                setPanelViewport(size.x, size.y)
+            }
+            return
+        }
         stretchToFill = settings.stretchToFill
         forcedScale = settings.forcedScale && settings.viewMode == Settings.ViewMode.SURFACE
 
@@ -123,18 +151,21 @@ object HeadUnitScreenConfig {
 
         // Only update if dimensions or settings changed
         val currentHash = computeSettingsHash(settings)
-        if (isInitialized && realScreenWidthPx == finalRealW && realScreenHeightPx == finalRealH && lastSettingsHash == currentHash) {
+        if (!changedPanel && isInitialized && realScreenWidthPx == finalRealW && realScreenHeightPx == finalRealH && lastSettingsHash == currentHash) {
             return
         }
 
         // If settings changed (e.g. orientation swap), unlock resolution before recalculating
-        if (isInitialized && lastSettingsHash != 0 && lastSettingsHash != currentHash) {
+        // Not for a new size alone: the running stream keeps its resolution when its view is resized
+        val choices = choicesHash(settings)
+        if (isInitialized && lastSettingsHash != 0 && lastChoicesHash != choices) {
             AppLog.i("[UI_DEBUG] HeadUnitScreenConfig: Settings changed ($lastSettingsHash -> $currentHash). Unlocking resolution.")
             unlockResolution()
         }
 
         isInitialized = true
         lastSettingsHash = currentHash
+        lastChoicesHash = choices
         currentSettings = settings
 
         // Full immersive (both bars hidden) or partial (top-only / left-only): the window is
@@ -231,6 +262,7 @@ object HeadUnitScreenConfig {
         if (!canResizeHeightInPlace(from, to)) return false
         currentSettings = settings
         lastSettingsHash = computeSettingsHash(settings)
+        lastChoicesHash = choicesHash(settings)
         systemInsetTop = OemDisplayChrome.topBarReservePx(to == Settings.FullscreenMode.NAV_ONLY)
         recalculate()
         settings.cachedSurfaceWidth = screenWidthPx
@@ -245,6 +277,7 @@ object HeadUnitScreenConfig {
     }
 
     fun updateInsets(left: Int, top: Int, right: Int, bottom: Int) {
+        if (inProjectionPanel) return
         if (systemInsetLeft == left && systemInsetTop == top && systemInsetRight == right && systemInsetBottom == bottom) {
             return
         }
@@ -318,7 +351,9 @@ object HeadUnitScreenConfig {
         // Orientation for the AA stream must follow the physical panel, not the inset-shrunk
         // usable box. A wide left nav can make usable width < height and AUTO would then ask
         // for portrait 1080x1920 on a landscape HU — the picture looks destroyed.
-        val isPortraitDisplay = realScreenHeightPx > realScreenWidthPx
+        val orientationWidth = if (inProjectionPanel && panelFullWidth > 0) panelFullWidth else realScreenWidthPx
+        val orientationHeight = if (inProjectionPanel && panelFullHeight > 0) panelFullHeight else realScreenHeightPx
+        val isPortraitDisplay = orientationHeight > orientationWidth
         val canNegotiateHevc = canNegotiateHevcHighResolution()
 
         // 1. Determine base negotiated resolution
@@ -354,7 +389,7 @@ object HeadUnitScreenConfig {
         // 1440p/4K are never raised.
         val preCapResolution = negotiatedResolutionType
         val panelCeiling = autoResolutionForPanel(realScreenWidthPx, realScreenHeightPx, isPortraitDisplay, canNegotiateHevc)
-        if (pixelsOf(negotiatedResolutionType) > pixelsOf(panelCeiling)) {
+        if (!isResolutionLocked && pixelsOf(negotiatedResolutionType) > pixelsOf(panelCeiling)) {
             negotiatedResolutionType = panelCeiling
         }
         // A USB device that sent no picture at a higher size is asked for 720p (#31).
@@ -388,18 +423,23 @@ object HeadUnitScreenConfig {
         val w = getNegotiatedWidth()
         val h = getNegotiatedHeight()
         scaleFactor = videoScale(w, h)
-        isPortraitScaled = (!isSmallScreen || w < screenWidthPx) &&
-            screenWidthPx.toFloat() / screenHeightPx < w.toFloat() / h
     }
 
     private fun videoScale(w: Int, h: Int): Float {
         // A stream narrower than the panel (720p on the MG4's 1920x640) is upscaled by the view, so
         // the margins must assume the same uniform scale or the phone lays out a taller picture.
-        if ((!isSmallScreen || w < screenWidthPx) && screenWidthPx > 0 && screenHeightPx > 0) {
-            return maxOf(screenWidthPx.toFloat() / w, screenHeightPx.toFloat() / h)
+        if ((inProjectionPanel || !isSmallScreen || w < screenWidthPx) && screenWidthPx > 0 && screenHeightPx > 0) {
+            // Keep the full-display pixel scale as the divider moves. The phone lays out
+            // the smaller viewport using margins at that same scale.
+            val width = if (inProjectionPanel) maxOf(screenWidthPx, panelFullWidth) else screenWidthPx
+            val height = if (inProjectionPanel) maxOf(screenHeightPx, panelFullHeight) else screenHeightPx
+            return uniformFillScale(w, h, width, height)
         }
         return 1f
     }
+
+    internal fun uniformFillScale(videoW: Int, videoH: Int, viewW: Int, viewH: Int): Float =
+        maxOf(viewW.toFloat() / videoW, viewH.toFloat() / videoH)
 
     fun getAdjustedHeight(): Int {
         return (getNegotiatedHeight() * scaleFactor).roundToInt()
@@ -407,10 +447,6 @@ object HeadUnitScreenConfig {
 
     fun getAdjustedWidth(): Int {
         return (getNegotiatedWidth() * scaleFactor).roundToInt()
-    }
-
-    private fun getAspectRatio(): Float {
-        return getNegotiatedWidth().toFloat() / getNegotiatedHeight().toFloat()
     }
 
     private fun heightOf(resolution: VideoResolution): Int =
@@ -467,43 +503,35 @@ object HeadUnitScreenConfig {
         return if (denominator == 0.0f) 1.0f else numerator / denominator
     }
 
-    fun getScaleX(): Float {
-        if (forcedScale) {
-            return 1.0f
-        }
+    /** How much larger than the view the whole video is drawn, so that the part without margins fills it. */
+    fun getScaleX(): Float =
+        if (forcedScale) 1.0f else viewScale(getNegotiatedWidth(), scaleFactor, screenWidthPx)
 
-        if (getNegotiatedWidth() > screenWidthPx) {
-            return divideOrOne(getNegotiatedWidth().toFloat(), screenWidthPx.toFloat())
-        }
-        if (isPortraitScaled) {
-            return divideOrOne(getAspectRatio(), (screenWidthPx.toFloat() / screenHeightPx.toFloat()))
-        }
-        return 1.0f
-    }
+    fun getScaleY(): Float = when {
+        forcedScale -> 1.0f
         // Stretch option PR #259
-    fun getScaleY(): Float {
-        if (forcedScale) {
-            return 1.0f
-        }
-
-        if (getNegotiatedHeight() > screenHeightPx) {
-            return if (stretchToFill) {
-                // Before PR #233 Fix scaler Y
-                divideOrOne(getNegotiatedHeight().toFloat(), screenHeightPx.toFloat())
-            } else {
-                // After PR #233 Fix scaler Y
-                divideOrOne((screenWidthPx.toFloat() / screenHeightPx.toFloat()), getAspectRatio())
-            }
-        }
-
-        if (isPortraitScaled) {
-            return 1.0f
-        }
-
-        return divideOrOne((screenWidthPx.toFloat() / screenHeightPx.toFloat()), getAspectRatio())
+        stretchToFill && getNegotiatedHeight() > screenHeightPx ->
+            divideOrOne(getNegotiatedHeight().toFloat(), screenHeightPx.toFloat())
+        else -> viewScale(getNegotiatedHeight(), scaleFactor, screenHeightPx)
     }
+
+    /**
+     * The same scale of the video on both axes, whatever the view's shape: the margins assume it too. The height
+     * once came from the ratio of the view, true only at the video's full width: the picture was squeezed in a
+     * narrower one, as beside a launcher's panel.
+     */
+    internal fun viewScale(videoPx: Int, videoScale: Float, viewPx: Int): Float =
+        if (videoPx <= 0 || viewPx <= 0) 1.0f else videoPx * videoScale / viewPx
 
     fun getDensityDpi(): Int = getDensityDpi(negotiatedResolutionType)
+
+    /** Give Maps enough logical width for its interactive layout at Dash's 952 px minimum.
+     * Density is negotiated once per session, so controls keep their scale as Dash resizes. */
+    internal fun dashPanelDensity(resolution: VideoResolution, preferredDpi: Int): Int {
+        val longEdge = maxOf(widthOf(resolution), heightOf(resolution))
+        val maxDpi = (176f * longEdge / 1920).roundToInt()
+        return minOf(preferredDpi, maxDpi)
+    }
 
     internal fun getDensityDpi(resolution: VideoResolution): Int {
         if (this::currentSettings.isInitialized && currentSettings.dpiPixelDensity != 0) {
@@ -524,6 +552,24 @@ object HeadUnitScreenConfig {
 
     fun getUsableWidth(): Int = screenWidthPx
     fun getUsableHeight(): Int = screenHeightPx
+
+    fun setPanelViewport(width: Int, height: Int) {
+        if (!inProjectionPanel || width <= 0 || height <= 0) return
+        systemInsetLeft = 0
+        systemInsetTop = 0
+        systemInsetRight = 0
+        systemInsetBottom = 0
+        realScreenWidthPx = width
+        realScreenHeightPx = height
+        isInitialized = true
+        recalculate()
+    }
+
+    fun leavePanel() {
+        if (!inProjectionPanel) return
+        inProjectionPanel = false
+        isInitialized = false
+    }
 
     /**
      * Called when the actual rendering surface dimensions become known (from onSurfaceChanged).
@@ -555,7 +601,7 @@ object HeadUnitScreenConfig {
             return false
         }
 
-        if( (diffW > 0 && getNegotiatedWidth() == finalSurfaceW) || (diffH > 0 && getNegotiatedHeight() == finalSurfaceH)) {
+        if (getNegotiatedWidth() == finalSurfaceW && getNegotiatedHeight() == finalSurfaceH) {
             AppLog.i("[UI_DEBUG_FIX] Surface mismatch detected but matches negotiated resolution. Usable: ${screenWidthPx}x${screenHeightPx}, Actual surface: ${finalSurfaceW}x${finalSurfaceH}. Ignoring.")
             return false
         }
@@ -578,6 +624,16 @@ object HeadUnitScreenConfig {
      * Used to invalidate the cached surface dimensions when settings change.
      */
     fun computeSettingsHash(settings: Settings): Int {
+        var hash = choicesHash(settings)
+        // Include physical dimensions in the hash. If the screen rotates or a foldable is unfolded,
+        // the hash will change, triggering a clean recalculation.
+        hash = 31 * hash + realScreenWidthPx
+        hash = 31 * hash + realScreenHeightPx
+        return hash
+    }
+
+    /** The settings alone, without the size of the screen. */
+    private fun choicesHash(settings: Settings): Int {
         var hash = 17
         hash = 31 * hash + settings.resolutionId
         hash = 31 * hash + if (com.andrerinas.openheadunit.aap.UsbVideoFallback.capActive(settings.usb720pDevices)) 1 else 0
@@ -591,10 +647,6 @@ object HeadUnitScreenConfig {
         hash = 31 * hash + settings.fullscreenMode.value
         hash = 31 * hash + (if (settings.stretchToFill) 1 else 0)
         hash = 31 * hash + (if (settings.forcedScale) 1 else 0)
-        // Include physical dimensions in the hash. If the screen rotates or a foldable is unfolded,
-        // the hash will change, triggering a clean unlock and recalculation.
-        hash = 31 * hash + realScreenWidthPx
-        hash = 31 * hash + realScreenHeightPx
         return hash
     }
 

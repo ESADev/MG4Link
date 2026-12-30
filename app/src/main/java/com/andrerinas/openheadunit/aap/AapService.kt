@@ -1047,6 +1047,7 @@ class AapService : Service(), UsbReceiver.Listener {
                             settings.openProjectionOnConnect,
                             AapProjectionActivity.isForeground,
                             com.andrerinas.openheadunit.main.MainActivity.inFront,
+                            dashPanel(),
                         )
                         if (open) {
                             launchAapProjectionActivity()
@@ -1135,6 +1136,7 @@ class AapService : Service(), UsbReceiver.Listener {
             PhoneProfiles.opensScreen(this, settings.openProjectionOnConnect),
             AapProjectionActivity.isForeground,
             com.andrerinas.openheadunit.main.MainActivity.inFront,
+            dashPanel(),
         )
         if (open && !AapProjectionActivity.isForeground) {
             launchAapProjectionActivity()
@@ -1390,6 +1392,8 @@ class AapService : Service(), UsbReceiver.Listener {
             AppLog.w("AapService: pause SAIC radio failed: ${e.message}")
         }
     }
+
+    private fun dashPanel(): Boolean = ProjectionOpenPolicy.dashOwnsPanel(this)
 
     private fun launchAapProjectionActivity() {
         if (App.isPiPActive) {
@@ -3524,6 +3528,7 @@ class AapService : Service(), UsbReceiver.Listener {
      * background activity start restrictions.
      */
     private fun launchMainActivityIfNeeded(source: String) {
+        if (dashPanel()) return
         val settings = App.provide(this).settings
         if (!settings.autoStartOnUsb) return
 
