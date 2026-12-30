@@ -51,6 +51,7 @@ object HeadUnitScreenConfig {
     private var realScreenHeightPx: Int = 0
     private var panelFullWidth = 0
     private var panelFullHeight = 0
+    @Volatile internal var dashPanelUsesAdaptiveScale = false
     var inProjectionPanel: Boolean = false
         private set
 
@@ -426,6 +427,9 @@ object HeadUnitScreenConfig {
     }
 
     private fun videoScale(w: Int, h: Int): Float {
+        if (dashPanelUsesAdaptiveScale && inProjectionPanel && panelFullWidth > 0 && panelFullHeight > 0) {
+            return dashPanelScale(w, h, screenWidthPx, screenHeightPx, panelFullWidth, panelFullHeight)
+        }
         // A stream narrower than the panel (720p on the MG4's 1920x640) is upscaled by the view, so
         // the margins must assume the same uniform scale or the phone lays out a taller picture.
         if ((inProjectionPanel || !isSmallScreen || w < screenWidthPx) && screenWidthPx > 0 && screenHeightPx > 0) {
@@ -525,12 +529,38 @@ object HeadUnitScreenConfig {
 
     fun getDensityDpi(): Int = getDensityDpi(negotiatedResolutionType)
 
-    /** Give Maps enough logical width for its interactive layout at Dash's 952 px minimum.
-     * Density is negotiated once per session, so controls keep their scale as Dash resizes. */
-    internal fun dashPanelDensity(resolution: VideoResolution, preferredDpi: Int): Int {
-        val longEdge = maxOf(widthOf(resolution), heightOf(resolution))
-        val maxDpi = (176f * longEdge / 1920).roundToInt()
-        return minOf(preferredDpi, maxDpi)
+    /** AA holds its advertised DPI until disconnect. The uniform scale and live margins let the
+     * displayed DPI change together with the logical viewport, without losing the phone session. */
+    internal fun dashPanelDensity(resolution: VideoResolution): Int =
+        dashPanelFrameDensity(heightOf(resolution))
+
+    private fun dashPanelFrameDensity(videoHeight: Int): Int = 133 * videoHeight / 720
+
+    /** Interpolate down to a whole DPI between Maps' measured interactive limits on MG4. */
+    internal fun dashPanelDisplayDensity(panelWidth: Int): Int {
+        val width = panelWidth.coerceAtLeast(720)
+        return when {
+            width <= 840 -> 158 + (width - 720) * (189 - 158) / (840 - 720)
+            width <= 952 -> 189 + (width - 840) * (214 - 189) / (952 - 840)
+            width < 1010 -> 214 + (width - 952) * (227 - 214) / (1010 - 952)
+            else -> 227
+        }
+    }
+
+    internal fun dashPanelScale(
+        videoWidth: Int,
+        videoHeight: Int,
+        width: Int,
+        height: Int,
+        fullWidth: Int,
+        fullHeight: Int,
+    ): Float {
+        val panelWidth = (width * 1920f / fullWidth).roundToInt()
+        val displayDensity = dashPanelDisplayDensity(panelWidth) * fullHeight / 720f
+        return maxOf(
+            uniformFillScale(videoWidth, videoHeight, width, height),
+            displayDensity / dashPanelFrameDensity(videoHeight),
+        )
     }
 
     internal fun getDensityDpi(resolution: VideoResolution): Int {

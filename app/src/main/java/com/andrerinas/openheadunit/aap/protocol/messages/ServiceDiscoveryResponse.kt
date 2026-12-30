@@ -130,6 +130,7 @@ class ServiceDiscoveryResponse private constructor(proto: Control.ServiceDiscove
 
                     logNegotiatedCodecCapability(context, effectiveCodec, settings)
                     val dashPanel = com.andrerinas.openheadunit.aap.ProjectionOpenPolicy.dashOwnsPanel(context)
+                    HeadUnitScreenConfig.dashPanelUsesAdaptiveScale = dashPanel
                     resolutions.forEachIndexed { index, resolution ->
                         val (widthMargin, heightMargin) = HeadUnitScreenConfig.videoMargins(resolution)
                         AppLog.i("[ServiceDiscovery] Video config $index: $resolution, margins=${widthMargin}x${heightMargin}")
@@ -141,7 +142,7 @@ class ServiceDiscoveryResponse private constructor(proto: Control.ServiceDiscove
                             }
                             val dpi = HeadUnitScreenConfig.getDensityDpi(resolution)
                             setDensity(if (dashPanel) {
-                                HeadUnitScreenConfig.dashPanelDensity(resolution, dpi)
+                                HeadUnitScreenConfig.dashPanelDensity(resolution)
                             } else dpi)
                             setPixelAspectRatioE4(HeadUnitScreenConfig.getPixelAspectRatioE4())
                             setMarginWidth(widthMargin)
