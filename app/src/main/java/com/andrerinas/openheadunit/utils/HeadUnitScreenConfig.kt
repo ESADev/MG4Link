@@ -49,6 +49,8 @@ object HeadUnitScreenConfig {
     // Raw Screen Dimensions (Full Display)
     private var realScreenWidthPx: Int = 0
     private var realScreenHeightPx: Int = 0
+    private var panelFullWidth = 0
+    private var panelFullHeight = 0
     var inProjectionPanel: Boolean = false
         private set
 
@@ -70,7 +72,10 @@ object HeadUnitScreenConfig {
             densityDpi = displayMetrics.densityDpi
             if (changedPanel || !isInitialized) {
                 val size = android.graphics.Point()
-                checkNotNull(activity).windowManager.defaultDisplay.getRealSize(size)
+                val panelActivity = checkNotNull(activity)
+                panelActivity.windowManager.defaultDisplay.getRealSize(size)
+                panelFullWidth = panelActivity.intent.getIntExtra("app.mg4dash.extra.PROJECTION_PANEL_FULL_WIDTH", 0)
+                panelFullHeight = panelActivity.intent.getIntExtra("app.mg4dash.extra.PROJECTION_PANEL_FULL_HEIGHT", 0)
                 setPanelViewport(size.x, size.y)
             }
             return
@@ -346,7 +351,9 @@ object HeadUnitScreenConfig {
         // Orientation for the AA stream must follow the physical panel, not the inset-shrunk
         // usable box. A wide left nav can make usable width < height and AUTO would then ask
         // for portrait 1080x1920 on a landscape HU — the picture looks destroyed.
-        val isPortraitDisplay = realScreenHeightPx > realScreenWidthPx
+        val orientationWidth = if (inProjectionPanel && panelFullWidth > 0) panelFullWidth else realScreenWidthPx
+        val orientationHeight = if (inProjectionPanel && panelFullHeight > 0) panelFullHeight else realScreenHeightPx
+        val isPortraitDisplay = orientationHeight > orientationWidth
         val canNegotiateHevc = canNegotiateHevcHighResolution()
 
         // 1. Determine base negotiated resolution
@@ -422,7 +429,11 @@ object HeadUnitScreenConfig {
         // A stream narrower than the panel (720p on the MG4's 1920x640) is upscaled by the view, so
         // the margins must assume the same uniform scale or the phone lays out a taller picture.
         if ((inProjectionPanel || !isSmallScreen || w < screenWidthPx) && screenWidthPx > 0 && screenHeightPx > 0) {
-            return uniformFillScale(w, h, screenWidthPx, screenHeightPx)
+            // Keep the full-display pixel scale as the divider moves. The phone lays out
+            // the smaller viewport using margins at that same scale.
+            val width = if (inProjectionPanel) maxOf(screenWidthPx, panelFullWidth) else screenWidthPx
+            val height = if (inProjectionPanel) maxOf(screenHeightPx, panelFullHeight) else screenHeightPx
+            return uniformFillScale(w, h, width, height)
         }
         return 1f
     }

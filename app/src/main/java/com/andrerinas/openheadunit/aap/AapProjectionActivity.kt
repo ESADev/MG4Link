@@ -1426,6 +1426,8 @@ open class AapProjectionActivity : SurfaceActivity(), IProjectionView.Callbacks,
     private fun topOfScreenIsOurs() = !carPullDownAtOpen
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        // The launcher owns the divider and Home key in the embedded display.
+        if (inDashPanel) return super.dispatchTouchEvent(ev)
         val sample = TopGestureRecognizer.Sample(
             action = when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> TopGestureRecognizer.Action.DOWN
